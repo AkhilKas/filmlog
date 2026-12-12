@@ -1,0 +1,64 @@
+# filmlog
+
+Tell it what you watched in plain English. It finds the exact film on TMDB, checks whether it's already on your Letterboxd, and if not, queues it as a diary entry dated today. Once a week (or whenever), export the queue as a CSV and upload it to the Letterboxd importer.
+
+Rewatches are always skipped. That's enforced in code (`FilmDB.enqueue`), not just in the prompt, so the model can't queue a film that's already logged even if it tries.
+
+## Setup
+
+```bash
+pip install -e .
+export ANTHROPIC_API_KEY=sk-ant-...
+export TMDB_READ_TOKEN=eyJ...      # free: themoviedb.org/settings/api
+```
+
+Seed the cache from your account export (Letterboxd Settings, Import & Export, Export Your Data):
+
+```bash
+filmlog seed ~/Downloads/letterboxd-yourname-2026-12-12.zip
+```
+
+It reads `watched.csv` and `diary.csv` from the ZIP. Re-seed from a fresh export any time; it only adds what's new.
+
+## Use
+
+```bash
+filmlog add "watched Heat and the new Dune last night"
+filmlog                      # interactive, one message per line
+filmlog -v add "Oldboy"      # show every tool call
+filmlog queue                # what's waiting to upload
+filmlog remove 949           # drop one by TMDB id
+filmlog export               # writes letterboxd_queue_YYYY-MM-DD.csv
+```
+
+If a title is ambiguous (Oldboy 2003 vs 2013), the agent asks you before queuing.
+
+Upload the exported file at letterboxd.com/import and check the matches on the preview screen. Because the CSV includes `tmdbID`, matching should be exact.
+
+## How it works
+
+```
+your message
+   -> Claude (tool-use loop, agent.py)
+        search_tmdb   -> pick the film, ask_user if unclear
+        check_logged  -> SQLite: your seeded history + the queue
+        queue_film    -> adds row with today's date, refuses duplicates
+   -> filmlog export  -> Title, Year, tmdbID, WatchedDate CSV
+```
+
+Exported rows stay in the database marked as exported, so a film you've uploaded is still recognized as logged without needing to re-seed.
+
+## Known gaps
+
+- **Films you log by hand** on the Letterboxd app or site aren't in the cache until you re-seed from a new export. If you log a film by hand and then also tell the agent, it will queue it again. The importer preview will show the duplicate, but re-seeding every month or so avoids it.
+- **Matching against your history is by normalized title and year** (allowing a one-year difference), because Letterboxd's export doesn't include TMDB IDs. Two different films with the same title released a year apart could collide. This is rare.
+- **The date is always the day you run `add`**, not the day you watched. If you tell it "last night" it still uses today. Change `enqueue` in `db.py` if you want the model to set the date.
+- **Exporting marks rows as done.** If you lose the CSV before uploading, there's no "re-export" command yet. The rows are still in the `queue` table in the SQLite file.
+
+## Config
+
+| Variable | Default |
+|---|---|
+| `FILMLOG_MODEL` | `claude-sonnet-5-5` |
+| `FILMLOG_DB` | `~/.filmlog/filmlog.db` |
+| `TMDB_READ_TOKEN` or `TMDB_API_KEY` | required |

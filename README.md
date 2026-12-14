@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/AkhilKas/filmlog/actions/workflows/ci.yml/badge.svg)](https://github.com/AkhilKas/filmlog/actions/workflows/ci.yml)
 
-Tell it what you watched in plain English. It finds the exact film on TMDB, checks whether it's already on your Letterboxd, and if not, queues it as a diary entry dated today. Once a week (or whenever), export the queue as a CSV and upload it to the Letterboxd importer.
+Tell it what you watched in plain English. It finds the exact film on TMDB, checks whether it's already on your Letterboxd, and if not, queues it as a diary entry dated today, or on a date you choose. Once a week (or whenever), export the queue as a CSV and upload it to the Letterboxd importer.
 
 Rewatches are always skipped. That's enforced in code (`FilmDB.enqueue`), not just in the prompt, so the model can't queue a film that's already logged even if it tries. Likewise, the agent can only check or queue a TMDB id that its own `search_tmdb` call returned, and the title and year written to the queue come from TMDB, not from the model.
 
@@ -29,11 +29,14 @@ It reads `watched.csv` and `diary.csv` from the ZIP. Re-seed from a fresh export
 ## Use
 
 ```bash
-filmlog add "watched Heat and the new Dune last night"
+filmlog add "watched Heat and the new Dune"
+filmlog add --date yesterday "Heat"          # or -d 2026-12-10
 filmlog                      # interactive, one message per line
+filmlog -d yesterday         # interactive, everything dated yesterday
 filmlog -v add "Oldboy"      # show every tool call
 filmlog queue                # what's waiting to upload
 filmlog remove 949           # drop one by TMDB id
+filmlog set-date 949 2026-12-10   # change a queued film's diary date
 filmlog export               # writes letterboxd_queue_YYYY-MM-DD.csv (-2, -3... if taken)
 ```
 
@@ -50,7 +53,7 @@ your message
    -> Gemini (function-calling loop, agent.py)
         search_tmdb   -> pick the film, ask_user if unclear
         check_logged  -> SQLite: your seeded history + the queue
-        queue_film    -> adds row with today's date, refuses duplicates
+        queue_film    -> adds row with the diary date, refuses duplicates
    -> filmlog export  -> Title, Year, tmdbID, WatchedDate CSV
 ```
 
@@ -60,7 +63,7 @@ Exported rows stay in the database marked as exported, so a film you've uploaded
 
 - **Films you log by hand** on the Letterboxd app or site aren't in the cache until you re-seed from a new export. If you log a film by hand and then also tell the agent, it will queue it again. The importer preview will show the duplicate, but re-seeding every month or so avoids it.
 - **Matching against your history is by normalized title and year** (allowing a one-year difference), because Letterboxd's export doesn't include TMDB IDs. Two different films with the same title released a year apart could collide. This is rare. Titles in non-Latin scripts are matched exactly (case- and punctuation-insensitive) rather than transliterated.
-- **The date is always the day you run `add`**, not the day you watched. If you tell it "last night" it still uses today. Change `enqueue` in `db.py` if you want the model to set the date.
+- **The diary date comes from you, never from the AI.** It's today unless you pass `--date` (YYYY-MM-DD, `today` or `yesterday`). If you write "last night" without `--date`, the film is still dated today, and the reply tells you the `set-date` command to fix it. Dates in the future, or more than a year before the film's release, are refused as likely typos.
 - **Exporting marks rows as done.** If you lose the CSV before uploading, there's no "re-export" command yet. The rows are still in the `queue` table in the SQLite file.
 
 ## Development

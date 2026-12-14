@@ -148,4 +148,45 @@ def test_system_prompt_states_the_diary_date(make_agent):
     agent.client.models = Recording([text("done")])
     agent.watched_date = dt.date(2024, 3, 9)
     agent.handle("Heat")
-    assert "Diary date for this request: 2024-03-09" in seen["system"]
+    assert "The diary date for this request is 2024-03-09" in seen["system"]
+
+
+# ---------- dates from chat (Discord) ----------
+
+def test_chat_mode_uses_the_date_from_the_message(make_agent):
+    agent = make_agent()
+    agent.dates_from_chat = True
+    agent._run_tool("search_tmdb", {"query": "heat"})
+    agent._run_tool("queue_film", {"tmdb_id": 949, "title": "Heat", "watched_date": "2024-03-09"})
+    assert agent.db.pending()[0]["watched_date"] == "2024-03-09"
+    assert [q["watched_date"] for q in agent.queued] == ["2024-03-09"]
+
+
+def test_fixed_mode_ignores_a_date_from_the_model(make_agent):
+    agent = make_agent()
+    agent._run_tool("search_tmdb", {"query": "heat"})
+    agent._run_tool("queue_film", {"tmdb_id": 949, "title": "Heat", "watched_date": "2024-03-09"})
+    assert agent.db.pending()[0]["watched_date"] == dt.date.today().isoformat()
+
+
+def test_chat_mode_rejects_a_bad_date_from_the_model(make_agent):
+    agent = make_agent([
+        calls(("search_tmdb", {"query": "Heat"})),
+        calls(("queue_film", {"tmdb_id": 949, "title": "Heat", "watched_date": "2999-01-01"})),
+        text("That date is in the future, so I didn't add it."),
+    ])
+    agent.dates_from_chat = True
+    agent.handle("watched Heat on 2999-01-01")
+    error = agent.client.models.requests[-1][-1].parts[0].function_response.response
+    assert "future" in error["error"]
+    assert agent.db.pending() == [] and agent.queued == []
+
+
+def test_watched_date_is_only_offered_to_the_model_in_chat_mode():
+    def queue_params(dates_from_chat):
+        tool = agent_mod.gemini_tools(dates_from_chat)[0]
+        decl = next(d for d in tool.function_declarations if d.name == "queue_film")
+        return decl.parameters_json_schema["properties"]
+
+    assert "watched_date" in queue_params(True)
+    assert "watched_date" not in queue_params(False)

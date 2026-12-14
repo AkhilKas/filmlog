@@ -40,7 +40,7 @@ TOOLS = [
     },
     {
         "name": "check_logged",
-        "description": "Check whether a film is already on the user's Letterboxd or already waiting in the upload queue.",
+        "description": "Check whether a film is already on the user's Letterboxd or already waiting in the upload queue. tmdb_id must come from a search_tmdb result in this conversation.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -54,7 +54,7 @@ TOOLS = [
     },
     {
         "name": "queue_film",
-        "description": "Add a film to the upload queue as a diary entry dated today. Refuses films that are already logged or queued.",
+        "description": "Add a film to the upload queue as a diary entry dated today. tmdb_id must come from a search_tmdb result in this conversation; title and year are taken from TMDB. Refuses films that are already logged or queued.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -84,20 +84,40 @@ class FilmAgent:
         self.ask = ask
         self.verbose = verbose
         self.client = anthropic.Anthropic()
+        # TMDB results seen in the current request, by id. Only these can be checked or queued,
+        # and their TMDB title/year are used instead of whatever the model passes back.
+        self.seen: dict[int, dict] = {}
+
+    def _matched(self, tmdb_id) -> dict | None:
+        try:
+            return self.seen.get(int(tmdb_id))
+        except (TypeError, ValueError):
+            return None
 
     def _run_tool(self, name: str, args: dict):
         if name == "search_tmdb":
-            return tmdb.search_movies(args["query"], args.get("year"))
-        if name == "check_logged":
-            return self.db.check(args["tmdb_id"], args["title"], args.get("year"), args.get("original_title"))
-        if name == "queue_film":
-            return self.db.enqueue(args["tmdb_id"], args["title"], args.get("year"), args.get("original_title"))
+            results = tmdb.search_movies(args["query"], args.get("year"))
+            for film in results:
+                self.seen[film["tmdb_id"]] = film
+            return results
+        if name in ("check_logged", "queue_film"):
+            film = self._matched(args.get("tmdb_id"))
+            if film is None:
+                # Hard guardrail: never act on an id the model did not get from search_tmdb.
+                return {
+                    "queued": False,
+                    "error": f"tmdb_id {args.get('tmdb_id')} did not come from search_tmdb in this request; search first",
+                }
+            title = film["title"] or film["original_title"] or args.get("title") or ""
+            action = self.db.check if name == "check_logged" else self.db.enqueue
+            return action(film["tmdb_id"], title, film["year"], film["original_title"])
         if name == "ask_user":
             return {"answer": self.ask(f"\n{args['question']}\n> ")}
         return {"error": f"unknown tool {name}"}
 
     def handle(self, user_text: str) -> str:
         messages = [{"role": "user", "content": user_text}]
+        self.seen = {}
         system = SYSTEM.format(today=dt.date.today().isoformat())
 
         for _ in range(MAX_TURNS):

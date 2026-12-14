@@ -12,7 +12,7 @@ from .db import FilmDB
 MODEL = os.environ.get("FILMLOG_MODEL", "gemini-3.5-flash-lite")
 MAX_TURNS = 12
 
-SYSTEM = """You log films to the user's Letterboxd diary. Today is {today}.
+SYSTEM = """You log films to the user's Letterboxd diary. Today is {today}. Diary date for this request: {diary_date}.
 
 For each film the user mentions:
 1. Call search_tmdb to find the exact film. Use a year if the user gave one.
@@ -23,7 +23,11 @@ For each film the user mentions:
 4. If it is not logged, call queue_film. If it is already logged or already queued, skip it: rewatches
    are never added.
 
-The diary date is always today; you do not choose it. Never queue a film you have not matched on TMDB.
+The diary date is set by the user's command, not by you, and you cannot change it. If the user's message
+says they watched on a different day (e.g. "last night", "on Saturday"), still queue it, then add one line:
+"Diary date is {diary_date}; to change it: filmlog set-date TMDB_ID YYYY-MM-DD", with TMDB_ID replaced by
+the film's actual tmdb_id (e.g. filmlog set-date 949 2026-12-13).
+Never queue a film you have not matched on TMDB.
 Finish with one short line per film: queued, skipped (already logged), or not found."""
 
 TOOLS = [
@@ -55,7 +59,7 @@ TOOLS = [
     },
     {
         "name": "queue_film",
-        "description": "Add a film to the upload queue as a diary entry dated today. tmdb_id must come from a search_tmdb result in this conversation; title and year are taken from TMDB. Refuses films that are already logged or queued.",
+        "description": "Add a film to the upload queue as a diary entry on the diary date for this request. tmdb_id must come from a search_tmdb result in this conversation; title and year are taken from TMDB. Refuses films that are already logged or queued.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -85,8 +89,9 @@ GEMINI_TOOLS = [types.Tool(function_declarations=[
 
 
 class FilmAgent:
-    def __init__(self, db: FilmDB, ask=input, verbose: bool = False, client=None):
+    def __init__(self, db: FilmDB, ask=input, verbose: bool = False, client=None, watched_date: dt.date | None = None):
         self.db = db
+        self.watched_date = watched_date  # None means today, worked out per request
         self.ask = ask
         self.verbose = verbose
         # Reads GEMINI_API_KEY (or GOOGLE_API_KEY). Retries rate limits and "high demand" errors with backoff.
@@ -120,8 +125,9 @@ class FilmAgent:
                     "error": f"tmdb_id {args.get('tmdb_id')} did not come from search_tmdb in this request; search first",
                 }
             title = film["title"] or film["original_title"] or args.get("title") or ""
-            action = self.db.check if name == "check_logged" else self.db.enqueue
-            return action(film["tmdb_id"], title, film["year"], film["original_title"])
+            if name == "check_logged":
+                return self.db.check(film["tmdb_id"], title, film["year"], film["original_title"])
+            return self.db.enqueue(film["tmdb_id"], title, film["year"], film["original_title"], self.watched_date)
         if name == "ask_user":
             return {"answer": self.ask(f"\n{args['question']}\n> ")}
         return {"error": f"unknown tool {name}"}
@@ -130,7 +136,10 @@ class FilmAgent:
         self.seen = {}
         contents = [types.Content(role="user", parts=[types.Part.from_text(text=user_text)])]
         config = types.GenerateContentConfig(
-            system_instruction=SYSTEM.format(today=dt.date.today().isoformat()),
+            system_instruction=SYSTEM.format(
+                today=dt.date.today().isoformat(),
+                diary_date=(self.watched_date or dt.date.today()).isoformat(),
+            ),
             tools=GEMINI_TOOLS,
             # We run the tools ourselves so the guardrails above always apply.
             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),

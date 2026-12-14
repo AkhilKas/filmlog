@@ -56,6 +56,33 @@ def normalize(title: str) -> str:
     return re.sub(r"\s+", " ", t).strip()
 
 
+def parse_date(value) -> dt.date:
+    """A watched date from 'today', 'yesterday', YYYY-MM-DD or a date. Never in the future."""
+    if isinstance(value, dt.date):
+        day = value
+    else:
+        text = str(value).strip().lower()
+        if text == "today":
+            day = dt.date.today()
+        elif text == "yesterday":
+            day = dt.date.today() - dt.timedelta(days=1)
+        else:
+            try:
+                day = dt.date.fromisoformat(text)
+            except ValueError:
+                raise ValueError(f"'{value}' is not a date; use YYYY-MM-DD, 'today' or 'yesterday'") from None
+    if day > dt.date.today():
+        raise ValueError(f"{day.isoformat()} is in the future")
+    return day
+
+
+def _check_release(day: dt.date, title: str, year) -> None:
+    """Catch typos like 2016 for 2026: no watching a film more than a year before its release year."""
+    year = _to_year(year)
+    if year and day.year < year - 1:
+        raise ValueError(f"{day.isoformat()} is before {title} came out ({year})")
+
+
 def _to_year(value):
     try:
         return int(str(value).strip()[:4])
@@ -136,18 +163,36 @@ class FilmDB:
 
     # ---------- queue ----------
 
-    def enqueue(self, tmdb_id: int, title: str, year, original_title: str | None = None) -> dict:
+    def enqueue(self, tmdb_id: int, title: str, year, original_title: str | None = None, watched_date=None) -> dict:
+        """Queue a film as a diary entry on watched_date (default today). Raises ValueError for a bad date."""
+        day = parse_date(watched_date) if watched_date else dt.date.today()
+        _check_release(day, title, year)
         existing = self.check(tmdb_id, title, year, original_title)
         if existing["status"] != "not_logged":
             # Hard guardrail: never queue a rewatch, whatever the model decided.
             return {"queued": False, **existing}
-        today = dt.date.today().isoformat()
         self.conn.execute(
             "INSERT INTO queue (tmdb_id, title, year, norm, watched_date, queued_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (tmdb_id, title, _to_year(year), normalize(title), today, dt.datetime.now().isoformat(timespec="seconds")),
+            (tmdb_id, title, _to_year(year), normalize(title), day.isoformat(), dt.datetime.now().isoformat(timespec="seconds")),
         )
         self.conn.commit()
-        return {"queued": True, "detail": f"Queued {title} ({year}) with diary date {today}"}
+        return {"queued": True, "detail": f"Queued {title} ({year}) with diary date {day.isoformat()}"}
+
+    def set_date(self, tmdb_id: int, watched_date) -> str | None:
+        """Change the diary date of a pending film. Returns its title, or None if it isn't pending.
+
+        Raises ValueError for a bad date.
+        """
+        day = parse_date(watched_date)
+        row = self.conn.execute(
+            "SELECT title, year FROM queue WHERE tmdb_id = ? AND exported_at IS NULL", (tmdb_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        _check_release(day, row["title"], row["year"])
+        self.conn.execute("UPDATE queue SET watched_date = ? WHERE tmdb_id = ?", (day.isoformat(), tmdb_id))
+        self.conn.commit()
+        return row["title"]
 
     def pending(self):
         return self.conn.execute(

@@ -5,9 +5,18 @@ description = "AI agent that queues watched films as Letterboxd diary entries vi
 requires-python = ">=3.10"
 dependencies = ["anthropic", "requests"]
 
+[project.optional-dependencies]
+dev = ["pytest"]
+
 [project.scripts]
 filmlog = "filmlog.cli:main"
 
 [build-system]
 requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["filmlog"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -312,4 +312,19 @@ def main():
     with FilmDB() as db:  # fail fast if the database is unreachable; also creates the tables
         log.info("Database: %s (%d films in history)", db.location, db.count_logged())
 
-    FilmBot(int(owner), int(channel) if channel else None).run(os.environ["DISCORD_TOKEN"], log_handler=None)
+    # filmlog never joins voice channels, so the optional voice libraries aren't needed.
+    discord.VoiceClient.warn_nacl = False
+    discord.VoiceClient.warn_dave = False
+    try:
+        FilmBot(int(owner), int(channel) if channel else None).run(os.environ["DISCORD_TOKEN"], log_handler=None)
+    except discord.PrivilegedIntentsRequired:
+        raise SystemExit(
+            f"Discord refused to connect: reading messages in channel {channel} needs the Message Content Intent.\n"
+            "Turn it on at https://discord.com/developers/applications -> your app -> Bot -> "
+            "Privileged Gateway Intents -> Message Content Intent -> Save Changes.\n"
+            "Or remove DISCORD_CHANNEL_ID to use the bot in DMs only (DMs don't need it)."
+        ) from None
+    except discord.LoginFailure:
+        raise SystemExit(
+            "Discord rejected DISCORD_TOKEN. On the app's Bot page, use Reset Token and update DISCORD_TOKEN."
+        ) from None

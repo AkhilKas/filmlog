@@ -241,3 +241,38 @@ async def test_heartbeat_writes(filmbot, db_path):
     await filmbot.heartbeat.coro(filmbot)
     with FilmDB(db_path) as db:
         assert db._count("heartbeat") == 1
+
+
+# ---------- startup errors ----------
+
+@pytest.fixture
+def bot_env(monkeypatch, tmp_path):
+    monkeypatch.delenv("FILMLOG_DATABASE_URL", raising=False)
+    monkeypatch.setenv("FILMLOG_DB", str(tmp_path / "bot.db"))
+    for key, value in {"DISCORD_TOKEN": "t", "DISCORD_OWNER_ID": "1", "GEMINI_API_KEY": "g"}.items():
+        monkeypatch.setenv(key, value)
+
+
+def test_missing_message_content_intent_explains_the_fix(bot_env, monkeypatch):
+    import discord
+
+    monkeypatch.setenv("DISCORD_CHANNEL_ID", "10")
+
+    def refuse(self, token, **kwargs):
+        raise discord.PrivilegedIntentsRequired(None)
+
+    monkeypatch.setattr(FilmBot, "run", refuse)
+    with pytest.raises(SystemExit, match="Message Content Intent") as exc:
+        bot_mod.main()
+    assert "remove DISCORD_CHANNEL_ID" in str(exc.value)
+
+
+def test_bad_token_explains_the_fix(bot_env, monkeypatch):
+    import discord
+
+    def reject(self, token, **kwargs):
+        raise discord.LoginFailure("Improper token has been passed.")
+
+    monkeypatch.setattr(FilmBot, "run", reject)
+    with pytest.raises(SystemExit, match="Reset Token"):
+        bot_mod.main()

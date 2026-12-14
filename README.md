@@ -1,8 +1,10 @@
 # filmlog
 
+[![CI](https://github.com/AkhilKas/filmlog/actions/workflows/ci.yml/badge.svg)](https://github.com/AkhilKas/filmlog/actions/workflows/ci.yml)
+
 Tell it what you watched in plain English. It finds the exact film on TMDB, checks whether it's already on your Letterboxd, and if not, queues it as a diary entry dated today. Once a week (or whenever), export the queue as a CSV and upload it to the Letterboxd importer.
 
-Rewatches are always skipped. That's enforced in code (`FilmDB.enqueue`), not just in the prompt, so the model can't queue a film that's already logged even if it tries.
+Rewatches are always skipped. That's enforced in code (`FilmDB.enqueue`), not just in the prompt, so the model can't queue a film that's already logged even if it tries. Likewise, the agent can only check or queue a TMDB id that its own `search_tmdb` call returned, and the title and year written to the queue come from TMDB, not from the model.
 
 ## Setup
 
@@ -11,6 +13,8 @@ pip install -e .
 export ANTHROPIC_API_KEY=sk-ant-...
 export TMDB_READ_TOKEN=eyJ...      # free: themoviedb.org/settings/api
 ```
+
+Or copy `.env.example` to `.env` (in the folder you run `filmlog` from, or `~/.filmlog/.env`) and fill it in. Variables already set in your shell take precedence.
 
 Seed the cache from your account export (Letterboxd Settings, Import & Export, Export Your Data):
 
@@ -28,8 +32,10 @@ filmlog                      # interactive, one message per line
 filmlog -v add "Oldboy"      # show every tool call
 filmlog queue                # what's waiting to upload
 filmlog remove 949           # drop one by TMDB id
-filmlog export               # writes letterboxd_queue_YYYY-MM-DD.csv
+filmlog export               # writes letterboxd_queue_YYYY-MM-DD.csv (-2, -3... if taken)
 ```
+
+`export` never overwrites an existing file, so an earlier export you haven't uploaded yet is safe.
 
 If a title is ambiguous (Oldboy 2003 vs 2013), the agent asks you before queuing.
 
@@ -51,9 +57,16 @@ Exported rows stay in the database marked as exported, so a film you've uploaded
 ## Known gaps
 
 - **Films you log by hand** on the Letterboxd app or site aren't in the cache until you re-seed from a new export. If you log a film by hand and then also tell the agent, it will queue it again. The importer preview will show the duplicate, but re-seeding every month or so avoids it.
-- **Matching against your history is by normalized title and year** (allowing a one-year difference), because Letterboxd's export doesn't include TMDB IDs. Two different films with the same title released a year apart could collide. This is rare.
+- **Matching against your history is by normalized title and year** (allowing a one-year difference), because Letterboxd's export doesn't include TMDB IDs. Two different films with the same title released a year apart could collide. This is rare. Titles in non-Latin scripts are matched exactly (case- and punctuation-insensitive) rather than transliterated.
 - **The date is always the day you run `add`**, not the day you watched. If you tell it "last night" it still uses today. Change `enqueue` in `db.py` if you want the model to set the date.
 - **Exporting marks rows as done.** If you lose the CSV before uploading, there's no "re-export" command yet. The rows are still in the `queue` table in the SQLite file.
+
+## Development
+
+```bash
+pip install -e '.[dev]'
+pytest
+```
 
 ## Config
 

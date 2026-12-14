@@ -8,19 +8,21 @@
   filmlog remove 550                      drop a queued film by TMDB id
   filmlog set-date 550 2026-12-10         change a queued film's diary date
   filmlog export                          write the import CSV and mark those rows as exported
+  filmlog migrate                         copy ~/.filmlog/filmlog.db into $FILMLOG_DATABASE_URL (Supabase)
+  filmlog bot                             run the Discord bot
 """
 import argparse
 import datetime as dt
 import os
 from pathlib import Path
 
-from .db import FilmDB, parse_date
+from .db import FilmDB, default_db_path, parse_date, today
 from .env import load_env
 
 
 def _default_export_path() -> Path:
     """letterboxd_queue_YYYY-MM-DD.csv, or -2, -3... if an earlier export today already used that name."""
-    base = f"letterboxd_queue_{dt.date.today().isoformat()}"
+    base = f"letterboxd_queue_{today().isoformat()}"
     path, n = Path(f"{base}.csv"), 2
     while path.exists():
         path, n = Path(f"{base}-{n}.csv"), n + 1
@@ -40,7 +42,7 @@ DATE_HELP = "diary date: YYYY-MM-DD, 'today' or 'yesterday' (default today)"
 def main(argv=None):
     load_env()
     p = argparse.ArgumentParser(prog="filmlog", description="Queue films you've watched for Letterboxd import.")
-    p.add_argument("--db", help="SQLite path (default ~/.filmlog/filmlog.db or $FILMLOG_DB)")
+    p.add_argument("--db", help="SQLite path or postgres:// URL (default $FILMLOG_DATABASE_URL, else ~/.filmlog/filmlog.db)")
     p.add_argument("-v", "--verbose", action="store_true", help="print each tool call")
     p.add_argument("-d", "--date", type=_date_arg, help=DATE_HELP + "; for interactive mode")
     sub = p.add_subparsers(dest="cmd")
@@ -65,14 +67,39 @@ def main(argv=None):
     e = sub.add_parser("export", help="write the Letterboxd import CSV")
     e.add_argument("-o", "--out", help="output path, must not exist yet (default letterboxd_queue_YYYY-MM-DD.csv, numbered if taken)")
 
+    m = sub.add_parser("migrate", help="copy a local SQLite database into this one (e.g. Supabase)")
+    m.add_argument("source", nargs="?", help="SQLite file to copy from (default ~/.filmlog/filmlog.db or $FILMLOG_DB)")
+
+    sub.add_parser("bot", help="run the Discord bot (needs DISCORD_TOKEN and DISCORD_OWNER_ID)")
+
     args = p.parse_args(argv)
+
+    if args.cmd == "bot":
+        from .bot import main as run_bot  # imported late: discord.py is an optional dependency
+        run_bot()
+        return
+
     db = FilmDB(args.db)
+
+    if args.cmd == "migrate":
+        source = Path(args.source).expanduser() if args.source else default_db_path()
+        if db.kind == "sqlite" and Path(db.location).resolve() == source.resolve():
+            raise SystemExit(
+                "Source and destination are the same file. Set FILMLOG_DATABASE_URL (or --db postgres://...) "
+                "to the database you're copying into."
+            )
+        if not source.is_file():
+            raise SystemExit(f"{source} doesn't exist.")
+        with FilmDB(source) as src:
+            films, queued = db.copy_from(src)
+        print(f"Copied {source} into {db.location}: {films} films added to history, {queued} to the queue.")
+        print(f"History now holds {db.count_logged()} films.")
+        return
 
     if args.cmd == "seed":
         for path in args.path:
             print(f"{path}: {db.seed(path)} new films loaded")
-        total = db.conn.execute("SELECT COUNT(*) FROM logged").fetchone()[0]
-        print(f"Cache now holds {total} films")
+        print(f"History now holds {db.count_logged()} films ({db.location})")
         return
 
     if args.cmd == "queue":
@@ -107,7 +134,7 @@ def main(argv=None):
         return
 
     # add, or interactive mode
-    if db.conn.execute("SELECT COUNT(*) FROM logged").fetchone()[0] == 0:
+    if db.count_logged() == 0:
         print("Warning: cache is empty, so nothing will be detected as already logged. Run `filmlog seed <export.zip>` first.\n")
 
     if not (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")):

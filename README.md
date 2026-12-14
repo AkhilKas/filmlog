@@ -46,15 +46,75 @@ If a title is ambiguous (Oldboy 2003 vs 2013), the agent asks you before queuing
 
 Upload the exported file at letterboxd.com/import and check the matches on the preview screen. Because the CSV includes `tmdbID`, matching should be exact.
 
+## Discord bot
+
+Message a Discord bot instead of using the terminal: `watched Heat yesterday and Dune on Saturday`. It runs on [Fly.io](https://fly.io), and keeps your history and queue in [Supabase](https://supabase.com), the same database the `filmlog` command uses, so both always agree.
+
+```
+you: watched Heat yesterday and Parasite on Saturday
+bot: Heat (1995): queued
+     Parasite (2019): queued
+
+     Added to your queue
+     • Heat (1995): Sun 13 Dec 2026
+     • Parasite (2019): Sat 12 Dec 2026
+     [Change date: Heat] [Change date: Parasite]
+```
+
+- It only answers you (`DISCORD_OWNER_ID`), in DMs or in one channel (`DISCORD_CHANNEL_ID`).
+- Say when you watched ("yesterday", "last night", "on Saturday", "Dec 3"); no day means today. The AI reads the day, filmlog checks it (not in the future, not long before release), and the "Added to your queue" list shows each date as stored, with a **Change date** button.
+- Commands: `!queue`, `!date <tmdb_id> <date>`, `!remove <tmdb_id>`, `!export` (sends the CSV), `!seed` with your Letterboxd ZIP attached, `!help`.
+
+### 1. Supabase (the shared database)
+
+1. Create a free project at [supabase.com](https://supabase.com) and note the database password.
+2. Click **Connect** and copy the **Session pooler** connection string. It looks like `postgresql://postgres.<project>:<password>@aws-0-<region>.pooler.supabase.com:5432/postgres`. The session pooler works from any network; the "direct connection" needs IPv6.
+3. Add it to your `.env` as `FILMLOG_DATABASE_URL=...`, then copy your existing history and queue across:
+
+   ```bash
+   pip install -e '.[postgres]'
+   filmlog migrate          # copies ~/.filmlog/filmlog.db into Supabase; safe to repeat
+   ```
+
+   From now on the `filmlog` command uses Supabase too. Tables live in their own `filmlog` schema, which Supabase's public Data API doesn't expose.
+
+Free Supabase projects pause after a week without database activity. The bot writes a tiny "heartbeat" every 12 hours to prevent that. If the bot is off for a week and the project pauses, restore it from the Supabase dashboard; nothing is lost.
+
+### 2. Discord
+
+1. At the [Discord Developer Portal](https://discord.com/developers/applications), create an application, open **Bot**, and **Reset Token**. That's `DISCORD_TOKEN`.
+2. Only if you want to use a server channel rather than DMs: on the same page, turn on **Message Content Intent**.
+3. Under **OAuth2 → URL Generator**, tick the `bot` scope and the permissions *View Channels*, *Send Messages*, *Attach Files* and *Read Message History*. Open the generated link and add the bot to a private server of yours (you need a server in common to DM it).
+4. In Discord, turn on **Settings → Advanced → Developer Mode**, then right-click your name → **Copy User ID**: that's `DISCORD_OWNER_ID`. For a channel, right-click it → **Copy Channel ID** for `DISCORD_CHANNEL_ID`.
+5. Try it on your computer first: `pip install -e '.[postgres,discord]'`, add the values to `.env`, and run `filmlog bot`.
+
+### 3. Fly.io (keeps it running)
+
+```bash
+brew install flyctl
+fly auth login
+fly apps create filmlog-akhilkas      # app names are global: if taken, pick another and change fly.toml
+fly secrets set DISCORD_TOKEN=... DISCORD_OWNER_ID=... GEMINI_API_KEY=... TMDB_API_KEY=... \
+  FILMLOG_DATABASE_URL='postgresql://...'      # optional: DISCORD_CHANNEL_ID=...
+fly deploy --ha=false                 # one machine: two copies would both answer
+fly logs                              # should show "Logged in as ..."
+```
+
+`fly.toml` sets `FILMLOG_TZ` (what "today" means) to `America/New_York`; change it if you move. The smallest machine (shared CPU, 256 MB) is enough: the bot uses about 100 MB.
+
+**Automatic deploys:** run `fly tokens create deploy`, and add the output as a repository secret named `FLY_API_TOKEN` (GitHub → Settings → Secrets and variables → Actions). After that, every merge to `main` deploys the bot once all tests pass. Until the secret exists, the deploy step is skipped.
+
 ## How it works
 
 ```
-your message
+your message (terminal, or Discord via bot.py)
    -> Gemini (function-calling loop, agent.py)
         search_tmdb   -> pick the film, ask_user if unclear
-        check_logged  -> SQLite: your seeded history + the queue
+        check_logged  -> database: your seeded history + the queue
         queue_film    -> adds row with the diary date, refuses duplicates
-   -> filmlog export  -> Title, Year, tmdbID, WatchedDate CSV
+   -> filmlog export / !export  -> Title, Year, tmdbID, WatchedDate CSV
+
+database = Supabase (Postgres) when FILMLOG_DATABASE_URL is set, else a local SQLite file
 ```
 
 Exported rows stay in the database marked as exported, so a film you've uploaded is still recognized as logged without needing to re-seed.
@@ -63,8 +123,8 @@ Exported rows stay in the database marked as exported, so a film you've uploaded
 
 - **Films you log by hand** on the Letterboxd app or site aren't in the cache until you re-seed from a new export. If you log a film by hand and then also tell the agent, it will queue it again. The importer preview will show the duplicate, but re-seeding every month or so avoids it.
 - **Matching against your history is by normalized title and year** (allowing a one-year difference), because Letterboxd's export doesn't include TMDB IDs. Two different films with the same title released a year apart could collide. This is rare. Titles in non-Latin scripts are matched exactly (case- and punctuation-insensitive) rather than transliterated.
-- **The diary date comes from you, never from the AI.** It's today unless you pass `--date` (YYYY-MM-DD, `today` or `yesterday`). If you write "last night" without `--date`, the film is still dated today, and the reply tells you the `set-date` command to fix it. Dates in the future, or more than a year before the film's release, are refused as likely typos.
-- **Exporting marks rows as done.** If you lose the CSV before uploading, there's no "re-export" command yet. The rows are still in the `queue` table in the SQLite file.
+- **In the terminal, the diary date comes from you, never from the AI.** It's today unless you pass `--date` (YYYY-MM-DD, `today` or `yesterday`). If you write "last night" without `--date`, the film is still dated today, and the reply tells you the `set-date` command to fix it. Dates in the future, or more than a year before the film's release, are refused as likely typos.
+- **Exporting marks rows as done.** If you lose the CSV before uploading, there's no "re-export" command yet. The rows are still in the `queue` table of the database.
 
 ## Development
 
@@ -73,11 +133,17 @@ pip install -e '.[dev]'
 pytest
 ```
 
+Database tests also run against Postgres when `FILMLOG_TEST_DATABASE_URL` points at a disposable database (each test uses its own throwaway schema); CI does this with a Postgres container.
+
 ## Config
 
 | Variable | Default |
 |---|---|
 | `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) | required |
 | `FILMLOG_MODEL` | `gemini-3.5-flash-lite` |
-| `FILMLOG_DB` | `~/.filmlog/filmlog.db` |
+| `FILMLOG_DATABASE_URL` | unset: use the local SQLite file. Set to a Supabase/Postgres URL to share one database with the bot |
+| `FILMLOG_DB` | `~/.filmlog/filmlog.db` (local SQLite file) |
+| `FILMLOG_TZ` | this computer's time zone; e.g. `America/New_York` (set in `fly.toml` for the bot) |
+| `DISCORD_TOKEN`, `DISCORD_OWNER_ID` | required for `filmlog bot` |
+| `DISCORD_CHANNEL_ID` | optional: a server channel the bot also answers in |
 | `TMDB_API_KEY` or `TMDB_READ_TOKEN` | required (either one; you don't need both) |

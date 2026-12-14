@@ -79,7 +79,12 @@ def main(argv=None):
         run_bot()
         return
 
-    db = FilmDB(args.db)
+    try:
+        db = FilmDB(args.db)
+    except Exception as e:
+        if type(e).__module__.startswith("psycopg"):  # unreachable Postgres/Supabase: no traceback
+            raise SystemExit(f"Couldn't connect to the database: {str(e).strip()}") from None
+        raise
 
     if args.cmd == "migrate":
         source = Path(args.source).expanduser() if args.source else default_db_path()

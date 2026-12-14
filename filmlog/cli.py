@@ -9,11 +9,23 @@
 """
 import argparse
 import datetime as dt
+from pathlib import Path
 
 from .db import FilmDB
+from .env import load_env
+
+
+def _default_export_path() -> Path:
+    """letterboxd_queue_YYYY-MM-DD.csv, or -2, -3... if an earlier export today already used that name."""
+    base = f"letterboxd_queue_{dt.date.today().isoformat()}"
+    path, n = Path(f"{base}.csv"), 2
+    while path.exists():
+        path, n = Path(f"{base}-{n}.csv"), n + 1
+    return path
 
 
 def main(argv=None):
+    load_env()
     p = argparse.ArgumentParser(prog="filmlog", description="Queue films you've watched for Letterboxd import.")
     p.add_argument("--db", help="SQLite path (default ~/.filmlog/filmlog.db or $FILMLOG_DB)")
     p.add_argument("-v", "--verbose", action="store_true", help="print each tool call")
@@ -31,10 +43,10 @@ def main(argv=None):
     r.add_argument("tmdb_id", type=int)
 
     e = sub.add_parser("export", help="write the Letterboxd import CSV")
-    e.add_argument("-o", "--out", help="output path (default letterboxd_queue_YYYY-MM-DD.csv)")
+    e.add_argument("-o", "--out", help="output path, must not exist yet (default letterboxd_queue_YYYY-MM-DD.csv, numbered if taken)")
 
     args = p.parse_args(argv)
-    db = FilmDB(args.db) if args.db else FilmDB()
+    db = FilmDB(args.db)
 
     if args.cmd == "seed":
         for path in args.path:
@@ -56,8 +68,11 @@ def main(argv=None):
         return
 
     if args.cmd == "export":
-        out = args.out or f"letterboxd_queue_{dt.date.today().isoformat()}.csv"
-        n = db.export(out)
+        out = Path(args.out).expanduser() if args.out else _default_export_path()
+        try:
+            n = db.export(out)
+        except FileExistsError:
+            raise SystemExit(f"{out} already exists; not overwriting it. Pick another path with -o.")
         print(f"Wrote {n} films to {out}" if n else "Nothing pending, no file written.")
         if n:
             print("Upload it at letterboxd.com/import and check the matches before confirming.")

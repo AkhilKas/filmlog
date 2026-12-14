@@ -9,7 +9,11 @@ import unicodedata
 import zipfile
 from pathlib import Path
 
-DEFAULT_DB = Path(os.environ.get("FILMLOG_DB", Path.home() / ".filmlog" / "filmlog.db"))
+
+def default_db_path() -> Path:
+    """Read FILMLOG_DB at call time, so a .env loaded by the CLI is respected."""
+    return Path(os.environ.get("FILMLOG_DB") or Path.home() / ".filmlog" / "filmlog.db").expanduser()
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS logged (
@@ -35,12 +39,21 @@ CREATE TABLE IF NOT EXISTS queue (
 
 
 def normalize(title: str) -> str:
-    """Loose title key so 'Love & Other Drugs' matches 'Love and Other Drugs'."""
+    """Loose title key so 'Love & Other Drugs' matches 'Love and Other Drugs'.
+
+    Titles with no Latin letters or digits (e.g. '기생충', '八佰') would reduce to an empty
+    string and collide with each other, so those fall back to a Unicode-aware key instead.
+    """
     t = unicodedata.normalize("NFKD", title).encode("ascii", "ignore").decode()
     t = t.lower().replace("&", " and ")
     t = re.sub(r"[^a-z0-9]+", " ", t).strip()
     t = re.sub(r"^(the|a|an) ", "", t)
-    return re.sub(r"\s+", " ", t)
+    t = re.sub(r"\s+", " ", t)
+    if t:
+        return t
+    t = unicodedata.normalize("NFKC", title).casefold()
+    t = re.sub(r"[\W_]+", " ", t)
+    return re.sub(r"\s+", " ", t).strip()
 
 
 def _to_year(value):
@@ -51,12 +64,24 @@ def _to_year(value):
 
 
 class FilmDB:
-    def __init__(self, path: Path = DEFAULT_DB):
-        path = Path(path)
+    def __init__(self, path: Path | str | None = None):
+        path = Path(path).expanduser() if path else default_db_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(path)
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
+        self._repair_empty_norms()
+
+    def _repair_empty_norms(self):
+        """Older versions stored an empty key for non-Latin titles; recompute those."""
+        for table, key in (("logged", "id"), ("queue", "tmdb_id")):
+            rows = self.conn.execute(f"SELECT {key}, title FROM {table} WHERE norm = ''").fetchall()
+            for row in rows:
+                # OR IGNORE: if the fixed key now duplicates a row, keep the existing one.
+                self.conn.execute(
+                    f"UPDATE OR IGNORE {table} SET norm = ? WHERE {key} = ?", (normalize(row["title"]), row[key])
+                )
+        self.conn.commit()
 
     # ---------- seeding from Letterboxd exports ----------
 
@@ -64,7 +89,7 @@ class FilmDB:
         added = 0
         for row in rows:
             title = (row.get("Name") or row.get("Title") or "").strip()
-            if not title:
+            if not title or not normalize(title):
                 continue
             cur = self.conn.execute(
                 "INSERT OR IGNORE INTO logged (title, year, norm, source) VALUES (?, ?, ?, ?)",
@@ -101,6 +126,7 @@ class FilmDB:
         keys = {normalize(title)}
         if original_title:
             keys.add(normalize(original_title))
+        keys.discard("")  # an empty key would match every other unkeyable title
         for key in keys:
             for row in self.conn.execute("SELECT title, year FROM logged WHERE norm = ?", (key,)):
                 # Allow a one-year slip: festival vs. wide release years differ between sites.
@@ -134,10 +160,15 @@ class FilmDB:
         return cur.rowcount > 0
 
     def export(self, out_path: str) -> int:
+        """Write pending rows to a new CSV and mark them exported.
+
+        Raises FileExistsError rather than overwriting: an earlier export may not be uploaded yet,
+        and its rows are already marked exported, so overwriting it would lose them.
+        """
         rows = self.pending()
         if not rows:
             return 0
-        with open(out_path, "w", newline="", encoding="utf-8") as f:
+        with open(out_path, "x", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
             w.writerow(["Title", "Year", "tmdbID", "WatchedDate"])
             for r in rows:

@@ -1,3 +1,5 @@
+import datetime as dt
+
 import pytest
 from google.genai import types
 
@@ -121,3 +123,29 @@ def test_handle_reports_blocked_response(make_agent):
 def test_handle_stops_after_max_turns(make_agent):
     agent = make_agent([calls(("search_tmdb", {"query": "Heat"}))] * agent_mod.MAX_TURNS)
     assert "too many steps" in agent.handle("Heat")
+
+
+# ---------- watched dates ----------
+
+
+def test_agent_queues_with_its_watched_date(make_agent):
+    agent = make_agent()
+    agent.watched_date = dt.date(2024, 3, 9)
+    agent._run_tool("search_tmdb", {"query": "heat"})
+    agent._run_tool("queue_film", {"tmdb_id": 949, "title": "Heat"})
+    assert agent.db.pending()[0]["watched_date"] == "2024-03-09"
+
+
+def test_system_prompt_states_the_diary_date(make_agent):
+    seen = {}
+
+    class Recording(FakeModels):
+        def generate_content(self, model, contents, config):
+            seen["system"] = config.system_instruction
+            return super().generate_content(model, contents, config)
+
+    agent = make_agent([text("done")])
+    agent.client.models = Recording([text("done")])
+    agent.watched_date = dt.date(2024, 3, 9)
+    agent.handle("Heat")
+    assert "Diary date for this request: 2024-03-09" in seen["system"]

@@ -8,10 +8,12 @@ Rewatches are always skipped. That's enforced in code (`FilmDB.enqueue`), not ju
 
 ## Setup
 
+Needs Python 3.11 or newer.
+
 ```bash
 pip install -e .
-export ANTHROPIC_API_KEY=sk-ant-...
-export TMDB_READ_TOKEN=eyJ...      # free: themoviedb.org/settings/api
+export GEMINI_API_KEY=...          # free: aistudio.google.com/apikey
+export TMDB_API_KEY=...            # free: themoviedb.org/settings/api
 ```
 
 Or copy `.env.example` to `.env` (in the folder you run `filmlog` from, or `~/.filmlog/.env`) and fill it in. Variables already set in your shell take precedence.
@@ -45,7 +47,7 @@ Upload the exported file at letterboxd.com/import and check the matches on the p
 
 ```
 your message
-   -> Claude (tool-use loop, agent.py)
+   -> Gemini (function-calling loop, agent.py)
         search_tmdb   -> pick the film, ask_user if unclear
         check_logged  -> SQLite: your seeded history + the queue
         queue_film    -> adds row with today's date, refuses duplicates
@@ -72,6 +74,7 @@ pytest
 
 | Variable | Default |
 |---|---|
-| `FILMLOG_MODEL` | `claude-sonnet-5-5` |
+| `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) | required |
+| `FILMLOG_MODEL` | `gemini-3.5-flash-lite` |
 | `FILMLOG_DB` | `~/.filmlog/filmlog.db` |
-| `TMDB_READ_TOKEN` or `TMDB_API_KEY` | required |
+| `TMDB_API_KEY` or `TMDB_READ_TOKEN` | required (either one; you don't need both) |

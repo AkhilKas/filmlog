@@ -1,0 +1,243 @@
+import asyncio
+import datetime as dt
+
+import pytest
+
+from filmlog import bot as bot_mod
+from filmlog.bot import FilmBot, apply_date_fix, queued_summary, run_command, split_message
+from filmlog.db import FilmDB
+
+OWNER, STRANGER, CHANNEL = 1, 2, 10
+
+
+@pytest.fixture
+def db_path(tmp_path):
+    return tmp_path / "test.db"
+
+
+@pytest.fixture
+def db(db_path):
+    with FilmDB(db_path) as database:
+        yield database
+
+
+# ---------- commands (no Discord involved) ----------
+
+def test_queue_command(db):
+    assert run_command(db, "!queue").text == "Queue is empty."
+    db.enqueue(949, "Heat", 1995, watched_date="2026-12-12")
+    text = run_command(db, "!queue").text
+    assert "`949` Heat (1995): Sat 12 Dec 2026" in text
+
+
+def test_remove_command(db):
+    db.enqueue(949, "Heat", 1995)
+    assert run_command(db, "!remove 949").text == "Removed."
+    assert "isn't in the pending queue" in run_command(db, "!remove 949").text
+    assert run_command(db, "!remove heat").text.startswith("Usage")
+
+
+def test_date_command(db):
+    db.enqueue(949, "Heat", 1995)
+    assert "Sat 12 Dec 2026" in run_command(db, "!date 949 2026-12-12").text
+    assert db.pending()[0]["watched_date"] == "2026-12-12"
+    assert run_command(db, "!date 949").text.startswith("Usage")
+    assert run_command(db, "!date 949 2999-01-01").text.startswith("Not changed")
+
+
+def test_export_command_marks_only_after_sending(db):
+    assert run_command(db, "!export").text == "Nothing pending."
+    db.enqueue(949, "Heat", 1995, watched_date="2026-12-12")
+    reply = run_command(db, "!export")
+    name, content = reply.file
+    assert name.startswith("letterboxd_queue_") and name.endswith(".csv")
+    assert b"Heat,1995,949,2026-12-12" in content
+    assert len(db.pending()) == 1  # not yet: the file hasn't reached Discord
+    reply.after_send(db)
+    assert db.pending() == []
+
+
+def test_unknown_and_help_commands(db):
+    assert "!queue" in run_command(db, "!help").text
+    assert "don't know" in run_command(db, "!frobnicate").text
+
+
+def test_apply_date_fix_for_missing_film(db):
+    assert "isn't in the pending queue" in apply_date_fix(db, 949, "2026-12-12")
+
+
+def test_queued_summary_shows_stored_dates():
+    summary = queued_summary([{"tmdb_id": 949, "title": "Heat", "year": 1995, "watched_date": "2026-12-12"}])
+    assert summary == "**Added to your queue**\n• Heat (1995): **Sat 12 Dec 2026**"
+    assert queued_summary([]) == ""
+
+
+def test_split_message_respects_discord_limit():
+    lines = "\n".join(f"line {i}" for i in range(1000))
+    chunks = split_message(lines, limit=100)
+    assert all(len(c) <= 100 for c in chunks)
+    assert "\n".join(chunks) == lines
+
+
+# ---------- the bot, with stand-ins for Discord ----------
+
+class Author:
+    def __init__(self, user_id, bot=False):
+        self.id, self.bot = user_id, bot
+
+
+class Typing:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class Channel:
+    def __init__(self, channel_id=CHANNEL):
+        self.id = channel_id
+        self.sent = []  # (content, kwargs)
+
+    async def send(self, content=None, **kwargs):
+        self.sent.append((content, kwargs))
+
+    def typing(self):
+        return Typing()
+
+
+class Message:
+    def __init__(self, content, author=OWNER, channel=None, attachments=()):
+        self.content = content
+        self.author = Author(author)
+        self.channel = channel or Channel()
+        self.attachments = list(attachments)
+
+
+class ScriptedAgent:
+    """Stands in for FilmAgent: optionally asks one question, then queues Heat on the date it's given."""
+
+    created = []
+
+    def __init__(self, db, ask, dates_from_chat):
+        self.db, self.ask, self.dates_from_chat = db, ask, dates_from_chat
+        self.queued = []
+        ScriptedAgent.created.append(self)
+
+    def handle(self, text):
+        self.text = text
+        if "Oldboy" in text:
+            self.answer = self.ask("Which Oldboy: 2003 or 2013?")
+            return f"Got it: {self.answer}"
+        result = self.db.enqueue(949, "Heat", 1995, watched_date="2026-12-12")
+        self.queued.append(result)
+        return "Heat (1995): queued"
+
+
+@pytest.fixture
+def filmbot(db_path):
+    ScriptedAgent.created = []
+    return FilmBot(OWNER, CHANNEL, db_factory=lambda: FilmDB(db_path), agent_factory=ScriptedAgent)
+
+
+async def test_ignores_other_people_and_channels(filmbot):
+    stranger = Message("!queue", author=STRANGER)
+    elsewhere = Message("!queue", channel=Channel(99))
+    await filmbot.on_message(stranger)
+    await filmbot.on_message(elsewhere)
+    assert stranger.channel.sent == [] and elsewhere.channel.sent == []
+
+
+async def test_command_reply(filmbot):
+    msg = Message("!queue")
+    await filmbot.on_message(msg)
+    assert msg.channel.sent[0][0] == "Queue is empty."
+
+
+async def test_chat_queues_and_offers_date_buttons(filmbot, db_path):
+    msg = Message("watched Heat on Saturday")
+    await filmbot.on_message(msg)
+    agent = ScriptedAgent.created[0]
+    assert agent.dates_from_chat is True and agent.text == "watched Heat on Saturday"
+
+    content, kwargs = msg.channel.sent[-1]
+    assert "Heat (1995): queued" in content
+    assert "Heat (1995): **Sat 12 Dec 2026**" in content
+    view = kwargs["view"]
+    assert [b.label for b in view.children] == ["Change date: Heat"]
+    with FilmDB(db_path) as db:
+        assert db.pending()[0]["watched_date"] == "2026-12-12"
+
+
+async def test_clarifying_question_round_trip(filmbot):
+    channel = Channel()
+    task = asyncio.create_task(filmbot.on_message(Message("watched Oldboy", channel=channel)))
+    for _ in range(200):  # wait until the bot has asked
+        if channel.sent:
+            break
+        await asyncio.sleep(0.01)
+    assert channel.sent[0][0] == "Which Oldboy: 2003 or 2013?"
+
+    await filmbot.on_message(Message("2003", channel=channel))  # the answer, not a new request
+    await asyncio.wait_for(task, 5)
+    assert ScriptedAgent.created[0].answer == "2003"
+    assert len(ScriptedAgent.created) == 1
+    assert channel.sent[-1][0] == "Got it: 2003"
+
+
+async def test_unanswered_question_times_out(filmbot, monkeypatch):
+    monkeypatch.setattr(bot_mod, "ANSWER_TIMEOUT", 0.05)
+    channel = Channel()
+    await asyncio.wait_for(filmbot.on_message(Message("watched Oldboy", channel=channel)), 5)
+    texts = [c for c, _ in channel.sent]
+    assert "No answer, so I've skipped that one." in texts
+    assert ScriptedAgent.created[0].answer.startswith("(The user did not answer")
+
+
+async def test_export_sends_file_then_marks_exported(filmbot, db_path):
+    with FilmDB(db_path) as db:
+        db.enqueue(949, "Heat", 1995)
+    msg = Message("!export")
+    await filmbot.on_message(msg)
+    _, kwargs = msg.channel.sent[0]
+    assert kwargs["file"].filename.endswith(".csv")
+    with FilmDB(db_path) as db:
+        assert db.pending() == []
+
+
+async def test_export_failure_keeps_films_pending(filmbot, db_path):
+    with FilmDB(db_path) as db:
+        db.enqueue(949, "Heat", 1995)
+
+    class BrokenChannel(Channel):
+        async def send(self, content=None, **kwargs):
+            if "file" in kwargs:
+                raise RuntimeError("upload failed")
+            await super().send(content, **kwargs)
+
+    msg = Message("!export", channel=BrokenChannel())
+    await filmbot.on_message(msg)
+    assert "Something went wrong" in msg.channel.sent[-1][0]
+    with FilmDB(db_path) as db:
+        assert len(db.pending()) == 1  # still there to export again
+
+
+async def test_seed_from_attachment(filmbot, db_path, tmp_path):
+    source = tmp_path / "watched.csv"
+    source.write_text("Date,Name,Year\n2024-01-01,Heat,1995\n")
+
+    class Attachment:
+        filename, size = "watched.csv", source.stat().st_size
+
+        async def save(self, path):
+            path.write_bytes(source.read_bytes())
+
+    msg = Message("!seed", attachments=[Attachment()])
+    await filmbot.on_message(msg)
+    assert msg.channel.sent[-1][0] == "watched.csv: 1 new films.\nHistory now holds 1 films."
+
+
+async def test_heartbeat_writes(filmbot, db_path):
+    await filmbot.heartbeat.coro(filmbot)
+    with FilmDB(db_path) as db:
+        assert db._count("heartbeat") == 1

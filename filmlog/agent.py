@@ -7,12 +7,12 @@ from google import genai
 from google.genai import types
 
 from . import tmdb
-from .db import FilmDB
+from .db import FilmDB, today
 
 MODEL = os.environ.get("FILMLOG_MODEL", "gemini-3.5-flash-lite")
 MAX_TURNS = 12
 
-SYSTEM = """You log films to the user's Letterboxd diary. Today is {today}. Diary date for this request: {diary_date}.
+SYSTEM = """You log films to the user's Letterboxd diary. Today is {weekday} {today}.
 
 For each film the user mentions:
 1. Call search_tmdb to find the exact film. Use a year if the user gave one.
@@ -23,12 +23,23 @@ For each film the user mentions:
 4. If it is not logged, call queue_film. If it is already logged or already queued, skip it: rewatches
    are never added.
 
-The diary date is set by the user's command, not by you, and you cannot change it. If the user's message
-says they watched on a different day (e.g. "last night", "on Saturday"), still queue it, then add one line:
-"Diary date is {diary_date}; to change it: filmlog set-date TMDB_ID YYYY-MM-DD", with TMDB_ID replaced by
-the film's actual tmdb_id (e.g. filmlog set-date 949 2026-12-13).
+{dates}
 Never queue a film you have not matched on TMDB.
 Finish with one short line per film: queued, skipped (already logged), or not found."""
+
+# Terminal: the date comes from the --date flag only.
+DATES_FIXED = """The diary date for this request is {diary_date}. It is set by the user's command, not by you, and you
+cannot change it. If the user's message says they watched on a different day (e.g. "last night", "on Saturday"),
+still queue it, then add one line:
+"Diary date is {diary_date}; to change it: filmlog set-date TMDB_ID YYYY-MM-DD", with TMDB_ID replaced by
+the film's actual tmdb_id (e.g. filmlog set-date 949 2026-12-13)."""
+
+# Chat (Discord): the date comes from the user's words; filmlog validates it and shows it back.
+DATES_CHAT = """Diary dates come from the user's own words. If they say when they watched a film ("yesterday", "last night",
+"on Saturday", "Dec 3"), pass that day to queue_film as watched_date (YYYY-MM-DD), worked out from today's date
+above: "last night" means yesterday, and a weekday means the most recent such day up to and including today.
+If they don't say when, leave watched_date out; it then defaults to today. Never invent a date.
+If queue_film rejects a date, tell the user why; don't retry with a different date."""
 
 TOOLS = [
     {
@@ -82,16 +93,39 @@ TOOLS = [
     },
 ]
 
-GEMINI_TOOLS = [types.Tool(function_declarations=[
-    types.FunctionDeclaration(name=t["name"], description=t["description"], parameters_json_schema=t["parameters"])
-    for t in TOOLS
-])]
+WATCHED_DATE_PARAM = {
+    "type": "string",
+    "description": "Day the user said they watched it, as YYYY-MM-DD. Leave out if they didn't say.",
+}
+
+
+def gemini_tools(dates_from_chat: bool) -> list[types.Tool]:
+    declarations = []
+    for t in TOOLS:
+        params = t["parameters"]
+        if dates_from_chat and t["name"] == "queue_film":
+            params = {**params, "properties": {**params["properties"], "watched_date": WATCHED_DATE_PARAM}}
+        declarations.append(
+            types.FunctionDeclaration(name=t["name"], description=t["description"], parameters_json_schema=params)
+        )
+    return [types.Tool(function_declarations=declarations)]
+
+
+def ask_in_terminal(question: str) -> str:
+    return input(f"\n{question}\n> ")
 
 
 class FilmAgent:
-    def __init__(self, db: FilmDB, ask=input, verbose: bool = False, client=None, watched_date: dt.date | None = None):
+    def __init__(self, db: FilmDB, ask=ask_in_terminal, verbose: bool = False, client=None,
+                 watched_date: dt.date | None = None, dates_from_chat: bool = False):
+        """watched_date: fixed diary date for every film (None: today).
+        dates_from_chat: instead, let the model pass the date the user wrote ("yesterday"); filmlog validates it.
+        """
         self.db = db
-        self.watched_date = watched_date  # None means today, worked out per request
+        self.watched_date = watched_date
+        self.dates_from_chat = dates_from_chat
+        # Films queued by the last handle() call, as filmlog recorded them (not as the model describes them).
+        self.queued: list[dict] = []
         self.ask = ask
         self.verbose = verbose
         # Reads GEMINI_API_KEY (or GOOGLE_API_KEY). Retries rate limits and "high demand" errors with backoff.
@@ -127,20 +161,27 @@ class FilmAgent:
             title = film["title"] or film["original_title"] or args.get("title") or ""
             if name == "check_logged":
                 return self.db.check(film["tmdb_id"], title, film["year"], film["original_title"])
-            return self.db.enqueue(film["tmdb_id"], title, film["year"], film["original_title"], self.watched_date)
+            day = args.get("watched_date") if self.dates_from_chat else self.watched_date
+            result = self.db.enqueue(film["tmdb_id"], title, film["year"], film["original_title"], day)
+            if result.get("queued"):
+                self.queued.append(result)
+            return result
         if name == "ask_user":
-            return {"answer": self.ask(f"\n{args['question']}\n> ")}
+            return {"answer": self.ask(args["question"])}
         return {"error": f"unknown tool {name}"}
 
     def handle(self, user_text: str) -> str:
         self.seen = {}
+        self.queued = []
+        now = today()
+        if self.dates_from_chat:
+            dates = DATES_CHAT
+        else:
+            dates = DATES_FIXED.format(diary_date=(self.watched_date or now).isoformat())
         contents = [types.Content(role="user", parts=[types.Part.from_text(text=user_text)])]
         config = types.GenerateContentConfig(
-            system_instruction=SYSTEM.format(
-                today=dt.date.today().isoformat(),
-                diary_date=(self.watched_date or dt.date.today()).isoformat(),
-            ),
-            tools=GEMINI_TOOLS,
+            system_instruction=SYSTEM.format(weekday=now.strftime("%A"), today=now.isoformat(), dates=dates),
+            tools=gemini_tools(self.dates_from_chat),
             # We run the tools ourselves so the guardrails above always apply.
             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
         )

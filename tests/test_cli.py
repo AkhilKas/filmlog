@@ -109,3 +109,25 @@ def test_set_date_command(tmp_path, monkeypatch, capsys):
 
     with pytest.raises(SystemExit, match="before Heat came out"):
         cli.main(["--db", str(db_path), "set-date", "949", "1980-01-01"])
+
+
+# ---------- migrate ----------
+
+def test_migrate_copies_local_database(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "load_env", lambda: [])
+    source, target = tmp_path / "local.db", tmp_path / "shared.db"
+    with FilmDB(source) as db:
+        db._ingest_rows([{"Name": "Heat", "Year": "1995"}], "test")
+        db.enqueue(438631, "Dune", 2021)
+    cli.main(["--db", str(target), "migrate", str(source)])
+    assert "1 films added to history, 1 to the queue" in capsys.readouterr().out
+    with FilmDB(target) as db:
+        assert db.count_logged() == 1 and len(db.pending()) == 1
+
+
+def test_migrate_refuses_to_copy_onto_itself(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "load_env", lambda: [])
+    path = tmp_path / "same.db"
+    FilmDB(path).close()
+    with pytest.raises(SystemExit, match="same file"):
+        cli.main(["--db", str(path), "migrate", str(path)])

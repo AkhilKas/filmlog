@@ -1,15 +1,35 @@
 import csv
 import datetime as dt
+import os
 import sqlite3
+import uuid
 
 import pytest
 
-from filmlog.db import FilmDB, default_db_path, normalize, parse_date
+from filmlog.db import FilmDB, default_db_path, normalize, parse_date, today
 
 
-@pytest.fixture
-def db(tmp_path):
-    return FilmDB(tmp_path / "test.db")
+PG_URL = os.environ.get("FILMLOG_TEST_DATABASE_URL")
+
+
+@pytest.fixture(params=["sqlite", "postgres"])
+def db(request, tmp_path):
+    """Every test using this runs against SQLite, and against Postgres when FILMLOG_TEST_DATABASE_URL is set."""
+    if request.param == "sqlite":
+        with FilmDB(tmp_path / "test.db") as database:
+            yield database
+        return
+    if not PG_URL:
+        pytest.skip("set FILMLOG_TEST_DATABASE_URL to run the Postgres tests")
+    schema = f"test_{uuid.uuid4().hex[:12]}"  # a throwaway schema per test
+    database = FilmDB(PG_URL, pg_schema=schema)
+    try:
+        yield database
+    finally:
+        database.conn.rollback()
+        database.conn.execute(f"DROP SCHEMA {schema} CASCADE")
+        database.conn.commit()
+        database.close()
 
 
 def seed(db, *films):
@@ -180,3 +200,48 @@ def test_export_uses_watched_date(db, tmp_path):
     out = tmp_path / "out.csv"
     db.export(out)
     assert next(csv.DictReader(out.open()))["WatchedDate"] == "2024-03-09"
+
+
+# ---------- Supabase / Postgres support ----------
+
+def test_seed_counts_only_new_films(db, tmp_path):
+    csv_path = tmp_path / "watched.csv"
+    csv_path.write_text("Date,Name,Year\n2024-01-01,Heat,1995\n2024-01-02,Parasite,2019\n")
+    assert db.seed(csv_path) == 2
+    assert db.seed(csv_path) == 0  # re-seeding is safe
+    assert db.count_logged() == 2
+
+
+def test_copy_from_local_database(db, tmp_path):
+    with FilmDB(tmp_path / "local.db") as local:
+        seed(local, ("Heat", 1995), ("기생충", 2019))
+        local.enqueue(438631, "Dune", 2021, watched_date="2024-03-09")
+        assert db.copy_from(local) == (2, 1)
+        assert db.copy_from(local) == (0, 0)  # running it again adds nothing
+    assert db.check(496243, "Parasite", 2019, "기생충")["status"] == "already_logged"
+    assert db.pending()[0]["watched_date"] == "2024-03-09"
+
+
+def test_export_csv_marks_nothing_until_asked(db):
+    db.enqueue(949, "Heat", 1995, watched_date="2024-03-09")
+    text, ids = db.export_csv()
+    assert ids == [949]
+    assert "Heat,1995,949,2024-03-09" in text
+    assert len(db.pending()) == 1
+    db.mark_exported(ids)
+    assert db.pending() == []
+
+
+def test_heartbeat_can_repeat(db):
+    db.heartbeat()
+    db.heartbeat()
+    assert db._count("heartbeat") == 1
+
+
+def test_timezone_decides_today(monkeypatch):
+    # UTC+14 and UTC-11 are 25 hours apart, so they are never on the same date.
+    monkeypatch.setenv("FILMLOG_TZ", "Pacific/Kiritimati")
+    ahead = today()
+    monkeypatch.setenv("FILMLOG_TZ", "Pacific/Pago_Pago")
+    assert today() != ahead
+

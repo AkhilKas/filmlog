@@ -3,10 +3,12 @@ name = "filmlog"
 version = "0.1.0"
 description = "AI agent that queues watched films as Letterboxd diary entries via CSV import"
 requires-python = ">=3.11"
-dependencies = ["google-genai>=3.9", "requests"]
+dependencies = ["google-genai>=3.9", "requests", "tzdata"]
 
 [project.optional-dependencies]
-dev = ["pytest"]
+postgres = ["psycopg[binary]>=3.2"]  # Supabase / any Postgres via FILMLOG_DATABASE_URL
+discord = ["discord.py>=2.7"]        # filmlog bot
+dev = ["pytest", "pytest-asyncio", "discord.py>=2.7"]
 
 [project.scripts]
 filmlog = "filmlog.cli:main"
@@ -20,3 +22,5 @@ packages = ["filmlog"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

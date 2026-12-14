@@ -1,0 +1,6 @@
+# Only pyproject.toml, README.md and filmlog/ are needed in the image; keep secrets and local data out.
+*
+!pyproject.toml
+!README.md
+!filmlog/
+filmlog/__pycache__/

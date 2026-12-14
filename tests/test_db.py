@@ -1,9 +1,10 @@
 import csv
+import datetime as dt
 import sqlite3
 
 import pytest
 
-from filmlog.db import FilmDB, default_db_path, normalize
+from filmlog.db import FilmDB, default_db_path, normalize, parse_date
 
 
 @pytest.fixture
@@ -113,3 +114,69 @@ def test_db_path_expands_tilde(monkeypatch, tmp_path):
     db = FilmDB()
     assert (tmp_path / "custom" / "filmlog.db").exists()
     assert isinstance(db.conn, sqlite3.Connection)
+
+
+# ---------- watched dates ----------
+
+TODAY = dt.date.today()
+
+
+@pytest.mark.parametrize("value, expected", [
+    ("today", TODAY),
+    ("Yesterday", TODAY - dt.timedelta(days=1)),
+    ("2024-03-09", dt.date(2024, 3, 9)),
+    (dt.date(2024, 3, 9), dt.date(2024, 3, 9)),
+])
+def test_parse_date(value, expected):
+    assert parse_date(value) == expected
+
+
+@pytest.mark.parametrize("value", ["last night", "2024-13-01", "09/03/2024", (TODAY + dt.timedelta(days=1)).isoformat()])
+def test_parse_date_rejects(value):
+    with pytest.raises(ValueError):
+        parse_date(value)
+
+
+def test_enqueue_defaults_to_today(db):
+    db.enqueue(949, "Heat", 1995)
+    assert db.pending()[0]["watched_date"] == TODAY.isoformat()
+
+
+def test_enqueue_with_watched_date(db):
+    db.enqueue(949, "Heat", 1995, watched_date=dt.date(2024, 3, 9))
+    assert db.pending()[0]["watched_date"] == "2024-03-09"
+
+
+def test_enqueue_rejects_date_long_before_release(db):
+    with pytest.raises(ValueError, match="before Dune"):
+        db.enqueue(438631, "Dune", 2021, watched_date="2016-05-01")
+    assert db.pending() == []
+    # A festival screening the year before release is fine.
+    assert db.enqueue(438631, "Dune", 2021, watched_date="2020-09-03")["queued"] is True
+
+
+def test_set_date(db):
+    db.enqueue(949, "Heat", 1995)
+    assert db.set_date(949, "2024-03-09") == "Heat"
+    assert db.pending()[0]["watched_date"] == "2024-03-09"
+
+
+def test_set_date_only_changes_pending_films(db, tmp_path):
+    assert db.set_date(949, "2024-03-09") is None  # not queued at all
+    db.enqueue(949, "Heat", 1995)
+    db.export(tmp_path / "out.csv")
+    assert db.set_date(949, "2024-03-09") is None  # already exported
+
+
+def test_set_date_validates(db):
+    db.enqueue(438631, "Dune", 2021)
+    with pytest.raises(ValueError):
+        db.set_date(438631, "2016-01-01")
+    assert db.pending()[0]["watched_date"] == TODAY.isoformat()
+
+
+def test_export_uses_watched_date(db, tmp_path):
+    db.enqueue(949, "Heat", 1995, watched_date="2024-03-09")
+    out = tmp_path / "out.csv"
+    db.export(out)
+    assert next(csv.DictReader(out.open()))["WatchedDate"] == "2024-03-09"

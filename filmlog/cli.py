@@ -1,10 +1,12 @@
 """filmlog CLI.
 
   filmlog seed letterboxd-export.zip      load what's already on your account
-  filmlog add "watched Dune 2 and Heat"   let the agent match, check and queue
+  filmlog add "watched Dune 2 and Heat"   let the agent match, check and queue (dated today)
+  filmlog add -d yesterday "Heat"         ... with a different diary date (YYYY-MM-DD, today, yesterday)
   filmlog                                 interactive mode, one message per line
   filmlog queue                           show what's waiting to upload
   filmlog remove 550                      drop a queued film by TMDB id
+  filmlog set-date 550 2026-12-10         change a queued film's diary date
   filmlog export                          write the import CSV and mark those rows as exported
 """
 import argparse
@@ -12,7 +14,7 @@ import datetime as dt
 import os
 from pathlib import Path
 
-from .db import FilmDB
+from .db import FilmDB, parse_date
 from .env import load_env
 
 
@@ -25,11 +27,22 @@ def _default_export_path() -> Path:
     return path
 
 
+def _date_arg(value: str) -> dt.date:
+    try:
+        return parse_date(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+
+
+DATE_HELP = "diary date: YYYY-MM-DD, 'today' or 'yesterday' (default today)"
+
+
 def main(argv=None):
     load_env()
     p = argparse.ArgumentParser(prog="filmlog", description="Queue films you've watched for Letterboxd import.")
     p.add_argument("--db", help="SQLite path (default ~/.filmlog/filmlog.db or $FILMLOG_DB)")
     p.add_argument("-v", "--verbose", action="store_true", help="print each tool call")
+    p.add_argument("-d", "--date", type=_date_arg, help=DATE_HELP + "; for interactive mode")
     sub = p.add_subparsers(dest="cmd")
 
     s = sub.add_parser("seed", help="load a Letterboxd export ZIP or CSV")
@@ -37,11 +50,17 @@ def main(argv=None):
 
     a = sub.add_parser("add", help="tell the agent what you watched")
     a.add_argument("text", nargs="+")
+    # SUPPRESS: when not given here, keep a --date given before the subcommand.
+    a.add_argument("-d", "--date", type=_date_arg, default=argparse.SUPPRESS, help=DATE_HELP)
 
     sub.add_parser("queue", help="list films waiting to upload")
 
     r = sub.add_parser("remove", help="remove a queued film")
     r.add_argument("tmdb_id", type=int)
+
+    sd = sub.add_parser("set-date", help="change the diary date of a queued film")
+    sd.add_argument("tmdb_id", type=int)
+    sd.add_argument("date", type=_date_arg, help="YYYY-MM-DD, 'today' or 'yesterday'")
 
     e = sub.add_parser("export", help="write the Letterboxd import CSV")
     e.add_argument("-o", "--out", help="output path, must not exist yet (default letterboxd_queue_YYYY-MM-DD.csv, numbered if taken)")
@@ -68,6 +87,14 @@ def main(argv=None):
         print("Removed." if db.remove(args.tmdb_id) else "Not in the pending queue.")
         return
 
+    if args.cmd == "set-date":
+        try:
+            title = db.set_date(args.tmdb_id, args.date)
+        except ValueError as e:
+            raise SystemExit(f"Not changed: {e}.")
+        print(f"{title}: diary date set to {args.date.isoformat()}." if title else "Not in the pending queue.")
+        return
+
     if args.cmd == "export":
         out = Path(args.out).expanduser() if args.out else _default_export_path()
         try:
@@ -89,7 +116,7 @@ def main(argv=None):
     from google.genai import errors as genai_errors
 
     from .agent import FilmAgent  # imported late so seed/export work without API keys
-    agent = FilmAgent(db, verbose=args.verbose)
+    agent = FilmAgent(db, verbose=args.verbose, watched_date=args.date)
 
     def run(text: str) -> str:
         try:
@@ -101,7 +128,8 @@ def main(argv=None):
         print(run(" ".join(args.text)))
         return
 
-    print("What did you watch? (blank line or Ctrl-D to quit)")
+    dated = f" (diary date {args.date.isoformat()})" if args.date else ""
+    print(f"What did you watch?{dated} (blank line or Ctrl-D to quit)")
     while True:
         try:
             line = input("> ").strip()

@@ -1,7 +1,9 @@
+import datetime as dt
 import os
 
 import pytest
 
+from filmlog import agent as agent_mod
 from filmlog import cli
 from filmlog.db import FilmDB
 from filmlog.env import load_env
@@ -49,3 +51,61 @@ def test_export_to_existing_path_exits_without_marking(tmp_path, monkeypatch):
         cli.main(["--db", str(db_path), "export", "-o", str(out)])
     assert out.read_text() == "keep me"
     assert len(FilmDB(db_path).pending()) == 1
+
+
+# ---------- watched dates ----------
+
+
+@pytest.fixture
+def fake_agent(monkeypatch):
+    """Capture the FilmAgent the CLI builds, without calling Gemini."""
+    made = {}
+
+    class FakeAgent:
+        def __init__(self, db, verbose=False, watched_date=None):
+            made["watched_date"] = watched_date
+
+        def handle(self, text):
+            return "ok"
+
+    monkeypatch.setattr(cli, "load_env", lambda: [])
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(agent_mod, "FilmAgent", FakeAgent)
+    return made
+
+
+@pytest.mark.parametrize("argv", [
+    ["add", "--date", "2024-03-09", "Heat"],
+    ["add", "-d", "2024-03-09", "Heat"],
+    ["--date", "2024-03-09", "add", "Heat"],
+])
+def test_add_date_in_either_position(tmp_path, fake_agent, argv):
+    cli.main(["--db", str(tmp_path / "test.db"), *argv])
+    assert fake_agent["watched_date"] == dt.date(2024, 3, 9)
+
+
+def test_add_without_date_leaves_it_to_today(tmp_path, fake_agent):
+    cli.main(["--db", str(tmp_path / "test.db"), "add", "Heat"])
+    assert fake_agent["watched_date"] is None
+
+
+@pytest.mark.parametrize("bad", ["last-night", "2999-01-01"])
+def test_add_rejects_bad_date(tmp_path, fake_agent, bad):
+    with pytest.raises(SystemExit):
+        cli.main(["--db", str(tmp_path / "test.db"), "add", "--date", bad, "Heat"])
+    assert "watched_date" not in fake_agent
+
+
+def test_set_date_command(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "load_env", lambda: [])
+    db_path = tmp_path / "test.db"
+    FilmDB(db_path).enqueue(949, "Heat", 1995)
+    cli.main(["--db", str(db_path), "set-date", "949", "2024-03-09"])
+    assert "Heat: diary date set to 2024-03-09" in capsys.readouterr().out
+    assert FilmDB(db_path).pending()[0]["watched_date"] == "2024-03-09"
+
+    cli.main(["--db", str(db_path), "set-date", "12345", "2024-03-09"])
+    assert "Not in the pending queue" in capsys.readouterr().out
+
+    with pytest.raises(SystemExit, match="before Heat came out"):
+        cli.main(["--db", str(db_path), "set-date", "949", "1980-01-01"])

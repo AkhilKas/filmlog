@@ -131,3 +131,12 @@ def test_migrate_refuses_to_copy_onto_itself(tmp_path, monkeypatch):
     FilmDB(path).close()
     with pytest.raises(SystemExit, match="same file"):
         cli.main(["--db", str(path), "migrate", str(path)])
+
+
+def test_unreachable_database_gives_a_clear_message(monkeypatch):
+    pytest.importorskip("psycopg")
+    monkeypatch.setattr(cli, "load_env", lambda: [])
+    with pytest.raises(SystemExit, match="Couldn't connect to the database") as exc:
+        cli.main(["--db", "postgresql://user:s3cret/pw@nonexistent.invalid:5432/postgres", "queue"])
+    assert "s3cret" not in str(exc.value)  # never echo the password
+

@@ -12,6 +12,7 @@ import sqlite3
 import unicodedata
 import zipfile
 from pathlib import Path
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 PG_SCHEMA = "filmlog"  # its own schema: Supabase's public Data API only exposes "public"
@@ -80,6 +81,23 @@ def default_db_path() -> Path:
 
 def is_postgres_url(target) -> bool:
     return str(target).startswith(("postgres://", "postgresql://"))
+
+
+def encode_password(url: str) -> str:
+    """Percent-encode special characters in a postgres:// URL's password.
+
+    Supabase passwords often contain characters like / ? # & @. Pasted into a URL as-is, they break it:
+    a '/' ends the login part early, so the username gets read as the host name. A password that is
+    already percent-encoded (contains %XX) is left alone.
+    """
+    scheme, sep, rest = url.partition("://")
+    if not sep or "@" not in rest:
+        return url
+    userinfo, _, hostpart = rest.rpartition("@")  # the host can't contain '@'; a password can
+    user, colon, password = userinfo.partition(":")
+    if not colon or re.search(r"%[0-9A-Fa-f]{2}", password):
+        return url
+    return f"{scheme}://{user}:{quote(password, safe='')}@{hostpart}"
 
 
 def _now() -> dt.datetime:
@@ -165,7 +183,9 @@ class FilmDB:
 
             self.kind = "postgres"
             # prepare_threshold=None: works through Supabase's transaction pooler (port 6543) as well.
-            self.conn = psycopg.connect(str(target), row_factory=dict_row, prepare_threshold=None, connect_timeout=15)
+            self.conn = psycopg.connect(
+                encode_password(str(target)), row_factory=dict_row, prepare_threshold=None, connect_timeout=15
+            )
             self.tables = {t: f"{pg_schema}.{t}" for t in TABLES}
             self.location = f"Postgres ({self.conn.info.host}, schema {pg_schema})"
             for stmt in _pg_schema_sql(pg_schema):

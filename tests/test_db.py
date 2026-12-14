@@ -6,7 +6,9 @@ import uuid
 
 import pytest
 
-from filmlog.db import FilmDB, default_db_path, normalize, parse_date, today
+from urllib.parse import unquote, urlsplit
+
+from filmlog.db import FilmDB, default_db_path, encode_password, normalize, parse_date, today
 
 
 PG_URL = os.environ.get("FILMLOG_TEST_DATABASE_URL")
@@ -244,4 +246,49 @@ def test_timezone_decides_today(monkeypatch):
     ahead = today()
     monkeypatch.setenv("FILMLOG_TZ", "Pacific/Pago_Pago")
     assert today() != ahead
+
+
+# ---------- passwords with special characters in the database URL ----------
+
+HOST = "aws-2-us-east-1.pooler.supabase.com:5432/postgres"
+
+
+@pytest.mark.parametrize("password", ["ab&c/d_e}f", "p@ss/word?x#y", "plain123", "100%sure", "[brackets]:colon"])
+def test_encode_password_makes_raw_passwords_parse(password):
+    url = encode_password(f"postgresql://postgres.ref:{password}@{HOST}")
+    parts = urlsplit(url)
+    assert parts.hostname == "aws-2-us-east-1.pooler.supabase.com"
+    assert parts.username == "postgres.ref"
+    assert unquote(parts.password) == password
+
+
+def test_encode_password_leaves_encoded_and_passwordless_urls_alone():
+    encoded = f"postgresql://postgres.ref:ab%26c%2Fd@{HOST}"
+    assert encode_password(encoded) == encoded
+    assert encode_password(f"postgresql://postgres@{HOST}") == f"postgresql://postgres@{HOST}"
+    assert encode_password("postgresql://localhost/postgres") == "postgresql://localhost/postgres"
+
+
+def test_connects_with_unencoded_special_password():
+    """End to end: a password like Supabase's, pasted into the URL as-is."""
+    if not PG_URL:
+        pytest.skip("set FILMLOG_TEST_DATABASE_URL to run the Postgres tests")
+    import psycopg
+
+    role, password = f"u_{uuid.uuid4().hex[:10]}", "a/b&c}_d@e?f#g"
+    admin = psycopg.connect(PG_URL, autocommit=True)
+    admin.execute(f"CREATE ROLE {role} LOGIN PASSWORD '{password}'")
+    admin.execute(f"GRANT CREATE ON DATABASE {admin.info.dbname} TO {role}")
+    schema = f"test_{uuid.uuid4().hex[:12]}"
+    try:
+        parts = urlsplit(PG_URL)
+        raw_url = f"postgresql://{role}:{password}@{parts.hostname}:{parts.port or 5432}{parts.path}"
+        with FilmDB(raw_url, pg_schema=schema) as database:
+            database.enqueue(949, "Heat", 1995)
+            assert len(database.pending()) == 1
+    finally:
+        admin.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+        admin.execute(f"REVOKE CREATE ON DATABASE {admin.info.dbname} FROM {role}")
+        admin.execute(f"DROP ROLE {role}")
+        admin.close()
 

@@ -2,8 +2,8 @@
 name = "filmlog"
 version = "0.1.0"
 description = "AI agent that queues watched films as Letterboxd diary entries via CSV import"
-requires-python = ">=3.10"
-dependencies = ["anthropic", "requests"]
+requires-python = ">=3.11"
+dependencies = ["google-genai>=3.9", "requests"]
 
 [project.optional-dependencies]
 dev = ["pytest"]

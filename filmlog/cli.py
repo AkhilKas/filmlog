@@ -9,6 +9,7 @@
 """
 import argparse
 import datetime as dt
+import os
 from pathlib import Path
 
 from .db import FilmDB
@@ -82,11 +83,22 @@ def main(argv=None):
     if db.conn.execute("SELECT COUNT(*) FROM logged").fetchone()[0] == 0:
         print("Warning: cache is empty, so nothing will be detected as already logged. Run `filmlog seed <export.zip>` first.\n")
 
+    if not (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")):
+        raise SystemExit("Set GEMINI_API_KEY (free at aistudio.google.com/apikey), in your shell or in .env.")
+
+    from google.genai import errors as genai_errors
+
     from .agent import FilmAgent  # imported late so seed/export work without API keys
     agent = FilmAgent(db, verbose=args.verbose)
 
+    def run(text: str) -> str:
+        try:
+            return agent.handle(text)
+        except genai_errors.APIError as e:
+            return f"Gemini API error ({e.code}): {e.message}"
+
     if args.cmd == "add":
-        print(agent.handle(" ".join(args.text)))
+        print(run(" ".join(args.text)))
         return
 
     print("What did you watch? (blank line or Ctrl-D to quit)")
@@ -97,7 +109,7 @@ def main(argv=None):
             break
         if not line:
             break
-        print(agent.handle(line), "\n")
+        print(run(line), "\n")
 
 
 if __name__ == "__main__":

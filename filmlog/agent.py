@@ -1,14 +1,15 @@
-"""The agent: a Claude tool-use loop over four tools (TMDB search, cache check, queue, ask the user)."""
+"""The agent: a Gemini function-calling loop over four tools (TMDB search, cache check, queue, ask the user)."""
 import datetime as dt
 import json
 import os
 
-import anthropic
+from google import genai
+from google.genai import types
 
 from . import tmdb
 from .db import FilmDB
 
-MODEL = os.environ.get("FILMLOG_MODEL", "claude-sonnet-5-5")
+MODEL = os.environ.get("FILMLOG_MODEL", "gemini-3.5-flash-lite")
 MAX_TURNS = 12
 
 SYSTEM = """You log films to the user's Letterboxd diary. Today is {today}.
@@ -29,7 +30,7 @@ TOOLS = [
     {
         "name": "search_tmdb",
         "description": "Search TMDB for a movie. Returns candidates with tmdb_id, title, original_title, year, popularity and a short overview.",
-        "input_schema": {
+        "parameters": {
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "Film title to search for"},
@@ -41,7 +42,7 @@ TOOLS = [
     {
         "name": "check_logged",
         "description": "Check whether a film is already on the user's Letterboxd or already waiting in the upload queue. tmdb_id must come from a search_tmdb result in this conversation.",
-        "input_schema": {
+        "parameters": {
             "type": "object",
             "properties": {
                 "tmdb_id": {"type": "integer"},
@@ -55,7 +56,7 @@ TOOLS = [
     {
         "name": "queue_film",
         "description": "Add a film to the upload queue as a diary entry dated today. tmdb_id must come from a search_tmdb result in this conversation; title and year are taken from TMDB. Refuses films that are already logged or queued.",
-        "input_schema": {
+        "parameters": {
             "type": "object",
             "properties": {
                 "tmdb_id": {"type": "integer"},
@@ -69,7 +70,7 @@ TOOLS = [
     {
         "name": "ask_user",
         "description": "Ask the user a short clarifying question, e.g. which of several same-name films they watched.",
-        "input_schema": {
+        "parameters": {
             "type": "object",
             "properties": {"question": {"type": "string"}},
             "required": ["question"],
@@ -77,13 +78,21 @@ TOOLS = [
     },
 ]
 
+GEMINI_TOOLS = [types.Tool(function_declarations=[
+    types.FunctionDeclaration(name=t["name"], description=t["description"], parameters_json_schema=t["parameters"])
+    for t in TOOLS
+])]
+
 
 class FilmAgent:
-    def __init__(self, db: FilmDB, ask=input, verbose: bool = False):
+    def __init__(self, db: FilmDB, ask=input, verbose: bool = False, client=None):
         self.db = db
         self.ask = ask
         self.verbose = verbose
-        self.client = anthropic.Anthropic()
+        # Reads GEMINI_API_KEY (or GOOGLE_API_KEY). Retries rate limits and "high demand" errors with backoff.
+        self.client = client or genai.Client(http_options=types.HttpOptions(retry_options=types.HttpRetryOptions(
+            attempts=5, initial_delay=2, max_delay=30, http_status_codes=[429, 500, 502, 503, 504],
+        )))
         # TMDB results seen in the current request, by id. Only these can be checked or queued,
         # and their TMDB title/year are used instead of whatever the model passes back.
         self.seen: dict[int, dict] = {}
@@ -96,7 +105,9 @@ class FilmAgent:
 
     def _run_tool(self, name: str, args: dict):
         if name == "search_tmdb":
-            results = tmdb.search_movies(args["query"], args.get("year"))
+            # Gemini sends JSON numbers as floats (2019.0); TMDB wants a plain year.
+            year = int(args["year"]) if args.get("year") else None
+            results = tmdb.search_movies(args["query"], year)
             for film in results:
                 self.seen[film["tmdb_id"]] = film
             return results
@@ -116,36 +127,42 @@ class FilmAgent:
         return {"error": f"unknown tool {name}"}
 
     def handle(self, user_text: str) -> str:
-        messages = [{"role": "user", "content": user_text}]
         self.seen = {}
-        system = SYSTEM.format(today=dt.date.today().isoformat())
+        contents = [types.Content(role="user", parts=[types.Part.from_text(text=user_text)])]
+        config = types.GenerateContentConfig(
+            system_instruction=SYSTEM.format(today=dt.date.today().isoformat()),
+            tools=GEMINI_TOOLS,
+            # We run the tools ourselves so the guardrails above always apply.
+            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+        )
 
         for _ in range(MAX_TURNS):
-            resp = self.client.messages.create(
-                model=MODEL, max_tokens=1024, system=system, tools=TOOLS, messages=messages
-            )
-            messages.append({"role": "assistant", "content": resp.content})
+            resp = self.client.models.generate_content(model=MODEL, contents=contents, config=config)
+            if not resp.candidates or resp.candidates[0].content is None:
+                return "The model returned no answer (it may have been blocked); nothing was queued."
 
-            if resp.stop_reason != "tool_use":
-                return "".join(b.text for b in resp.content if b.type == "text").strip()
+            calls = resp.function_calls or []
+            if not calls:
+                return (resp.text or "").strip()
 
-            results = []
-            for block in resp.content:
-                if block.type != "tool_use":
-                    continue
+            # Keep the model's turn exactly as returned: Gemini 3 needs its thought signatures back.
+            contents.append(resp.candidates[0].content)
+
+            parts = []
+            for call in calls:
+                args = dict(call.args or {})
                 try:
-                    out = self._run_tool(block.name, block.input)
-                    is_error = False
+                    out = self._run_tool(call.name, args)
                 except Exception as e:  # surface API/network errors to the model instead of crashing
-                    out, is_error = {"error": str(e)}, True
+                    out = {"error": str(e)}
                 if self.verbose:
-                    print(f"  [{block.name}] {json.dumps(block.input)} -> {json.dumps(out)[:300]}")
-                results.append({
-                    "type": "tool_result",
-                    "tool_use_id": block.id,
-                    "content": json.dumps(out),
-                    "is_error": is_error,
-                })
-            messages.append({"role": "user", "content": results})
+                    print(f"  [{call.name}] {json.dumps(args)} -> {json.dumps(out)[:300]}")
+                parts.append(types.Part(function_response=types.FunctionResponse(
+                    id=call.id,
+                    name=call.name,
+                    response=out if isinstance(out, dict) else {"result": out},
+                )))
+            # Function results go back in a "user" turn: the Gemini API only accepts user/model roles.
+            contents.append(types.Content(role="user", parts=parts))
 
         return "Stopped after too many steps; check the queue with `filmlog queue`."

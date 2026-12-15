@@ -94,7 +94,7 @@ if [ ! -x "$APP_DIR/.venv/bin/python" ]; then
 fi
 log "Installing filmlog and its libraries"
 "$APP_DIR/.venv/bin/pip" install --quiet --upgrade pip
-"$APP_DIR/.venv/bin/pip" install --quiet -e "$APP_DIR[postgres,discord]"
+"$APP_DIR/.venv/bin/pip" install --quiet -e "${APP_DIR}[postgres,discord]"
 
 # ---------- service ----------
 install -d -m 750 -o root -g "$BOT_USER" "$CONF_DIR"

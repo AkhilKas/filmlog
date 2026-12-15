@@ -94,11 +94,12 @@ Free Supabase projects pause after a week without database activity. The bot wri
 brew install flyctl
 fly auth login
 fly apps create filmlog-akhilkas      # app names are global: if taken, pick another and change fly.toml
-fly secrets set DISCORD_TOKEN=... DISCORD_OWNER_ID=... GEMINI_API_KEY=... TMDB_API_KEY=... \
-  FILMLOG_DATABASE_URL='postgresql://...'      # optional: DISCORD_CHANNEL_ID=...
+filmlog fly-secrets | fly secrets import   # copies the bot's settings from your .env
 fly deploy --ha=false                 # one machine: two copies would both answer
 fly logs                              # should show "Logged in as ..."
 ```
+
+`filmlog fly-secrets` prints `DISCORD_TOKEN`, `DISCORD_OWNER_ID`, `GEMINI_API_KEY`, `TMDB_API_KEY`, `FILMLOG_DATABASE_URL` and, if set, `DISCORD_CHANNEL_ID`, in the format `fly secrets import` reads. Piping avoids shell quoting, which matters because Supabase passwords often contain characters like `&`, `/` or `}` that break a typed `fly secrets set` command; it also keeps the values out of your shell history. It refuses to print to the screen. Stop the bot on your computer before deploying, or both copies will answer. Run the same pipe again after changing a setting.
 
 `fly.toml` sets `FILMLOG_TZ` (what "today" means) to `America/New_York`; change it if you move. The smallest machine (shared CPU, 256 MB) is enough: the bot uses about 100 MB.
 

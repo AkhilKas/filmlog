@@ -48,7 +48,7 @@ Upload the exported file at letterboxd.com/import and check the matches on the p
 
 ## Discord bot
 
-Message a Discord bot instead of using the terminal: `watched Heat yesterday and Dune on Saturday`. It runs on [Fly.io](https://fly.io), and keeps your history and queue in [Supabase](https://supabase.com), the same database the `filmlog` command uses, so both always agree.
+Message a Discord bot instead of using the terminal: `watched Heat yesterday and Dune on Saturday`. It runs on a free [Oracle Cloud](https://www.oracle.com/cloud/free/) server, and keeps your history and queue in [Supabase](https://supabase.com), the same database the `filmlog` command uses, so both always agree.
 
 ```
 you: watched Heat yesterday and Parasite on Saturday
@@ -88,22 +88,39 @@ Free Supabase projects pause after a week without database activity. The bot wri
 4. In Discord, turn on **Settings → Advanced → Developer Mode**, then right-click your name → **Copy User ID**: that's `DISCORD_OWNER_ID`. For a channel, right-click it → **Copy Channel ID** for `DISCORD_CHANNEL_ID`.
 5. Try it on your computer first: `pip install -e '.[postgres,discord]'`, add the values to `.env`, and run `filmlog bot`.
 
-### 3. Fly.io (keeps it running)
+### 3. Oracle Cloud (keeps it running)
+
+The bot runs as a background service on an Oracle Cloud Always Free server: it starts when the server boots, restarts if it stops, and runs as a locked-down user that can only make outgoing connections. It uses about 100 MB of memory, so the smallest server is plenty.
+
+1. In the Oracle Cloud console, **create a compute instance**: image **Canonical Ubuntu 24.04**, shape **VM.Standard.E2.1.Micro** (Always Free, AMD) or **VM.Standard.A1.Flex** (Always Free, Arm). Add your SSH public key, and note the instance's public IP. No inbound ports are needed besides SSH, which is open by default.
+2. **Install the bot** (replace `IP`; the user is `ubuntu` on Ubuntu, `opc` on Oracle Linux):
+
+   ```bash
+   ssh ubuntu@IP 'curl -fsSL https://raw.githubusercontent.com/AkhilKas/filmlog/main/deploy/oracle/setup.sh | sudo bash'
+   ```
+
+3. **Send it the settings from your `.env`**, then check it logged in:
+
+   ```bash
+   filmlog bot-env | ssh ubuntu@IP sudo /opt/filmlog/deploy/oracle/setup.sh set-env
+   ssh ubuntu@IP journalctl -u filmlog-bot -f    # should show "Logged in as ..."
+   ```
+
+   `filmlog bot-env` prints `DISCORD_TOKEN`, `DISCORD_OWNER_ID`, `GEMINI_API_KEY`, `TMDB_API_KEY`, `FILMLOG_DATABASE_URL` and, if set, `DISCORD_CHANNEL_ID`. Piping avoids shell quoting, which matters because Supabase passwords often contain characters like `&`, `/` or `}` that break a typed command, and it keeps the values out of your shell history. On the server they're saved to `/etc/filmlog/.env`, readable only by root and the bot. Run the same pipe again after changing a setting.
+
+Stop `filmlog bot` on your computer once the server runs it, or both copies will answer. The service sets `FILMLOG_TZ` (what "today" means) to `America/New_York` in `deploy/oracle/filmlog-bot.service`.
+
+**Idle servers:** Oracle may reclaim Always Free instances that look idle for a week (95th-percentile CPU, network and, on Arm, memory use below 20%), and a bot waiting for messages looks idle. Upgrading the account to Pay As You Go is widely reported to stop this, with Always Free resources still free. If the server is ever reclaimed, nothing is lost: your data is in Supabase, so create a new instance and repeat steps 2 and 3.
+
+**Automatic deploys:** let GitHub update the bot after every merge to `main`, once all checks pass:
 
 ```bash
-brew install flyctl
-fly auth login
-fly apps create filmlog-akhilkas      # app names are global: if taken, pick another and change fly.toml
-filmlog fly-secrets | fly secrets import   # copies the bot's settings from your .env
-fly deploy --ha=false                 # one machine: two copies would both answer
-fly logs                              # should show "Logged in as ..."
+ssh-keygen -t ed25519 -N '' -C filmlog-deploy -f filmlog-deploy        # a key just for deploys
+ssh ubuntu@IP 'cat >> ~/.ssh/authorized_keys' < filmlog-deploy.pub
+ssh-keyscan IP                                                          # the server's identity, for pinning
 ```
 
-`filmlog fly-secrets` prints `DISCORD_TOKEN`, `DISCORD_OWNER_ID`, `GEMINI_API_KEY`, `TMDB_API_KEY`, `FILMLOG_DATABASE_URL` and, if set, `DISCORD_CHANNEL_ID`, in the format `fly secrets import` reads. Piping avoids shell quoting, which matters because Supabase passwords often contain characters like `&`, `/` or `}` that break a typed `fly secrets set` command; it also keeps the values out of your shell history. It refuses to print to the screen. Stop the bot on your computer before deploying, or both copies will answer. Run the same pipe again after changing a setting.
-
-`fly.toml` sets `FILMLOG_TZ` (what "today" means) to `America/New_York`; change it if you move. The smallest machine (shared CPU, 256 MB) is enough: the bot uses about 100 MB.
-
-**Automatic deploys:** run `fly tokens create deploy`, and add the output as a repository secret named `FLY_API_TOKEN` (GitHub → Settings → Secrets and variables → Actions). After that, every merge to `main` deploys the bot once all tests pass. Until the secret exists, the deploy step is skipped.
+Then add four repository secrets (GitHub → Settings → Secrets and variables → Actions): `ORACLE_SSH_KEY` (contents of `filmlog-deploy`), `ORACLE_SSH_HOST` (the IP), `ORACLE_SSH_USER` (`ubuntu`) and `ORACLE_SSH_KNOWN_HOSTS` (the `ssh-keyscan` output), and delete the local key files. Until `ORACLE_SSH_KEY` exists, the deploy step is skipped. To update by hand instead: `ssh ubuntu@IP sudo /opt/filmlog/deploy/oracle/setup.sh`.
 
 ## How it works
 
@@ -144,7 +161,7 @@ Database tests also run against Postgres when `FILMLOG_TEST_DATABASE_URL` points
 | `FILMLOG_MODEL` | `gemini-3.5-flash-lite` |
 | `FILMLOG_DATABASE_URL` | unset: use the local SQLite file. Set to a Supabase/Postgres URL to share one database with the bot |
 | `FILMLOG_DB` | `~/.filmlog/filmlog.db` (local SQLite file) |
-| `FILMLOG_TZ` | this computer's time zone; e.g. `America/New_York` (set in `fly.toml` for the bot) |
+| `FILMLOG_TZ` | this computer's time zone; e.g. `America/New_York` (set in `deploy/oracle/filmlog-bot.service` for the bot) |
 | `DISCORD_TOKEN`, `DISCORD_OWNER_ID` | required for `filmlog bot` |
 | `DISCORD_CHANNEL_ID` | optional: a server channel the bot also answers in |
 | `TMDB_API_KEY` or `TMDB_READ_TOKEN` | required (either one; you don't need both) |

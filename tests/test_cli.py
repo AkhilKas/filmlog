@@ -142,7 +142,7 @@ def test_unreachable_database_gives_a_clear_message(monkeypatch):
 
 
 
-# ---------- fly-secrets ----------
+# ---------- bot-env ----------
 
 class FakeStdout:
     def __init__(self, tty=False):
@@ -169,22 +169,22 @@ def bot_settings(monkeypatch):
     monkeypatch.setenv("FILMLOG_DATABASE_URL", "postgresql://postgres.ref:ab&c/d}e@host:5432/postgres")
 
 
-def test_fly_secrets_prints_values_exactly(bot_settings):
+def test_bot_env_prints_values_exactly(bot_settings):
     out = FakeStdout()
-    cli.fly_secrets(out)
+    cli.bot_env(out)
     text = "".join(out.lines)
     assert "FILMLOG_DATABASE_URL=postgresql://postgres.ref:ab&c/d}e@host:5432/postgres\n" in text
     assert "DISCORD_TOKEN=tok.en.value\n" in text
     assert "DISCORD_CHANNEL_ID" not in text  # optional and unset
 
 
-def test_fly_secrets_refuses_to_print_to_the_screen(bot_settings):
+def test_bot_env_refuses_to_print_to_the_screen(bot_settings):
     with pytest.raises(SystemExit, match="pipe it"):
-        cli.fly_secrets(FakeStdout(tty=True))
+        cli.bot_env(FakeStdout(tty=True))
 
 
-def test_fly_secrets_lists_what_is_missing(bot_settings, monkeypatch):
+def test_bot_env_lists_what_is_missing(bot_settings, monkeypatch):
     monkeypatch.delenv("DISCORD_TOKEN")
     monkeypatch.delenv("TMDB_API_KEY")
     with pytest.raises(SystemExit, match="DISCORD_TOKEN, TMDB_API_KEY"):
-        cli.fly_secrets(FakeStdout())
+        cli.bot_env(FakeStdout())

@@ -10,7 +10,7 @@
   filmlog export                          write the import CSV and mark those rows as exported
   filmlog migrate                         copy ~/.filmlog/filmlog.db into $FILMLOG_DATABASE_URL (Supabase)
   filmlog bot                             run the Discord bot
-  filmlog fly-secrets | fly secrets import    copy the bot's settings from .env to Fly.io
+  filmlog bot-env | ssh <server> sudo ...     copy the bot's settings from .env to its server (see README)
 """
 import argparse
 import datetime as dt
@@ -35,15 +35,15 @@ BOT_SECRETS = ("DISCORD_TOKEN", "DISCORD_OWNER_ID", "GEMINI_API_KEY", "FILMLOG_D
 OPTIONAL_BOT_SECRETS = ("DISCORD_CHANNEL_ID", "TMDB_API_KEY", "TMDB_READ_TOKEN", "GOOGLE_API_KEY", "FILMLOG_MODEL")
 
 
-def fly_secrets(stdout=None) -> None:
-    """Print the bot's settings as NAME=VALUE lines for `fly secrets import`.
+def bot_env(stdout=None) -> None:
+    """Print the bot's settings as .env lines (NAME=VALUE), to pipe to the bot's server.
 
     Piping avoids shell quoting entirely, so values with & / } and the like (common in Supabase
     passwords) arrive intact and never end up in shell history.
     """
     stdout = stdout or sys.stdout
     if stdout.isatty():
-        raise SystemExit("This prints secrets, so pipe it instead: filmlog fly-secrets | fly secrets import")
+        raise SystemExit("This prints secrets, so pipe it to the server instead (see README, 'Discord bot').")
     missing = [k for k in BOT_SECRETS if not os.environ.get(k)]
     if not (os.environ.get("TMDB_API_KEY") or os.environ.get("TMDB_READ_TOKEN")):
         missing.append("TMDB_API_KEY")
@@ -99,12 +99,12 @@ def main(argv=None):
     m.add_argument("source", nargs="?", help="SQLite file to copy from (default ~/.filmlog/filmlog.db or $FILMLOG_DB)")
 
     sub.add_parser("bot", help="run the Discord bot (needs DISCORD_TOKEN and DISCORD_OWNER_ID)")
-    sub.add_parser("fly-secrets", help="print the bot's settings for: filmlog fly-secrets | fly secrets import")
+    sub.add_parser("bot-env", help="print the bot's settings from .env, to pipe to its server")
 
     args = p.parse_args(argv)
 
-    if args.cmd == "fly-secrets":
-        fly_secrets()
+    if args.cmd == "bot-env":
+        bot_env()
         return
 
     if args.cmd == "bot":

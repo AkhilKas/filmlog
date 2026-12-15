@@ -116,11 +116,24 @@ Stop `filmlog bot` on your computer once the server runs it, or both copies will
 
 ```bash
 ssh-keygen -t ed25519 -N '' -C filmlog-deploy -f filmlog-deploy        # a key just for deploys
-ssh ubuntu@IP 'cat >> ~/.ssh/authorized_keys' < filmlog-deploy.pub
-ssh-keyscan IP                                                          # the server's identity, for pinning
+# Allow it on the server, restricted to running the update script and nothing else:
+{ printf 'command="sudo /opt/filmlog/deploy/oracle/setup.sh",no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-pty '
+  cat filmlog-deploy.pub; } | ssh ubuntu@IP 'cat >> ~/.ssh/authorized_keys'
+ssh-keyscan -t ed25519 IP > known_hosts                                  # the server's identity, for pinning
+ssh-keygen -lf known_hosts         # must match the fingerprint shown when you first connected
 ```
 
-Then add four repository secrets (GitHub → Settings → Secrets and variables → Actions): `ORACLE_SSH_KEY` (contents of `filmlog-deploy`), `ORACLE_SSH_HOST` (the IP), `ORACLE_SSH_USER` (`ubuntu`) and `ORACLE_SSH_KNOWN_HOSTS` (the `ssh-keyscan` output), and delete the local key files. Until `ORACLE_SSH_KEY` exists, the deploy step is skipped. To update by hand instead: `ssh ubuntu@IP sudo /opt/filmlog/deploy/oracle/setup.sh`.
+Then add four repository secrets, in the browser (GitHub → Settings → Secrets and variables → Actions) or with `gh`, and delete the local files:
+
+```bash
+gh secret set ORACLE_SSH_KEY < filmlog-deploy
+gh secret set ORACLE_SSH_HOST --body IP
+gh secret set ORACLE_SSH_USER --body ubuntu
+gh secret set ORACLE_SSH_KNOWN_HOSTS < known_hosts
+rm filmlog-deploy filmlog-deploy.pub known_hosts
+```
+
+Because of the `command=` restriction, the deploy key can't open a shell or run anything else on the server, even if it leaked: whatever is asked, the server runs the update script. GitHub also refuses to connect if the server's identity doesn't match the pinned one. Until `ORACLE_SSH_KEY` exists, the deploy step is skipped. To update by hand instead: `ssh ubuntu@IP sudo /opt/filmlog/deploy/oracle/setup.sh`.
 
 ## How it works
 

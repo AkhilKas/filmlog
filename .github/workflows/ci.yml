@@ -112,27 +112,57 @@ jobs:
           echo "$out"
           echo "$out" | grep -q "Set DISCORD_TOKEN, DISCORD_OWNER_ID, GEMINI_API_KEY to run the bot"
 
+  server:
+    name: Install on a fresh Ubuntu server
+    runs-on: ubuntu-latest  # a real VM with systemd and sudo, like the Oracle Cloud server
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Lint the setup script
+        run: shellcheck deploy/oracle/setup.sh
+
+      - name: Install from this commit
+        run: |
+          git branch ci-under-test
+          sudo FILMLOG_REPO="$GITHUB_WORKSPACE" FILMLOG_BRANCH=ci-under-test deploy/oracle/setup.sh
+
+      - name: Running it again is safe
+        run: sudo FILMLOG_BRANCH=ci-under-test /opt/filmlog/deploy/oracle/setup.sh
+
+      - name: Settings reach the locked-down service, which starts the bot
+        run: |
+          # Settings without a Discord token: the bot must start, read them, and stop with its clear message.
+          printf 'GEMINI_API_KEY=test\nFILMLOG_DATABASE_URL=postgresql://u:a/b&c}d@db.invalid/postgres\n' \
+            | sudo /opt/filmlog/deploy/oracle/setup.sh set-env || true
+          sudo stat -c '%U:%G %a' /etc/filmlog/.env | grep -qx 'root:filmlog 640'
+          sudo journalctl -u filmlog-bot --no-pager --output=cat | tee bot.log
+          grep -q "Set DISCORD_TOKEN, DISCORD_OWNER_ID to run the bot" bot.log
+
   deploy:
-    name: Deploy bot to Fly.io
-    needs: [test, postgres, build, docker]
+    name: Deploy bot to Oracle Cloud
+    needs: [test, postgres, build, docker, server]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     concurrency:
-      group: deploy-fly
+      group: deploy-bot
       cancel-in-progress: false
     env:
-      FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+      SSH_KEY: ${{ secrets.ORACLE_SSH_KEY }}
     steps:
-      - name: Skip until Fly.io is set up
-        if: env.FLY_API_TOKEN == ''
-        run: echo "::notice::No FLY_API_TOKEN secret yet, so nothing was deployed. See README, 'Discord bot'."
+      - name: Skip until the server is set up
+        if: env.SSH_KEY == ''
+        run: echo "::notice::No ORACLE_SSH_KEY secret yet, so nothing was deployed. See README, 'Discord bot'."
 
-      - uses: actions/checkout@v5
-        if: env.FLY_API_TOKEN != ''
-
-      - uses: superfly/flyctl-actions/setup-flyctl@1.5
-        if: env.FLY_API_TOKEN != ''
-
-      - name: Deploy
-        if: env.FLY_API_TOKEN != ''
-        run: flyctl deploy --remote-only --ha=false  # one machine: two bots would both answer
+      - name: Update the bot over SSH
+        if: env.SSH_KEY != ''
+        env:
+          HOST: ${{ secrets.ORACLE_SSH_HOST }}
+          SSH_USER: ${{ secrets.ORACLE_SSH_USER }}
+          KNOWN_HOSTS: ${{ secrets.ORACLE_SSH_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts  # pinned host key: no trust-on-first-use
+          ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=yes "$SSH_USER@$HOST" \
+            sudo /opt/filmlog/deploy/oracle/setup.sh

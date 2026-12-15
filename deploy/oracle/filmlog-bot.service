@@ -1,0 +1,42 @@
+[Unit]
+Description=filmlog Discord bot
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=filmlog
+Group=filmlog
+# filmlog reads its settings from .env in the working directory.
+WorkingDirectory=/etc/filmlog
+ExecStart=/opt/filmlog/.venv/bin/filmlog bot
+# What "today" and "yesterday" mean; servers run on UTC.
+Environment=FILMLOG_TZ=America/New_York
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Restart=always
+RestartSec=10
+
+# The bot only needs outgoing connections to Discord, Gemini, TMDB and Supabase: lock down the rest.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+StateDirectory=filmlog
+MemoryMax=400M
+
+[Install]
+WantedBy=multi-user.target

@@ -140,3 +140,51 @@ def test_unreachable_database_gives_a_clear_message(monkeypatch):
         cli.main(["--db", "postgresql://user:s3cret/pw@nonexistent.invalid:5432/postgres", "queue"])
     assert "s3cret" not in str(exc.value)  # never echo the password
 
+
+
+# ---------- fly-secrets ----------
+
+class FakeStdout:
+    def __init__(self, tty=False):
+        self.tty, self.lines = tty, []
+
+    def isatty(self):
+        return self.tty
+
+    def write(self, text):
+        self.lines.append(text)
+
+    def flush(self):
+        pass
+
+
+@pytest.fixture
+def bot_settings(monkeypatch):
+    for key in cli.BOT_SECRETS + cli.OPTIONAL_BOT_SECRETS:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("DISCORD_TOKEN", "tok.en.value")
+    monkeypatch.setenv("DISCORD_OWNER_ID", "123")
+    monkeypatch.setenv("GEMINI_API_KEY", "g")
+    monkeypatch.setenv("TMDB_API_KEY", "t")
+    monkeypatch.setenv("FILMLOG_DATABASE_URL", "postgresql://postgres.ref:ab&c/d}e@host:5432/postgres")
+
+
+def test_fly_secrets_prints_values_exactly(bot_settings):
+    out = FakeStdout()
+    cli.fly_secrets(out)
+    text = "".join(out.lines)
+    assert "FILMLOG_DATABASE_URL=postgresql://postgres.ref:ab&c/d}e@host:5432/postgres\n" in text
+    assert "DISCORD_TOKEN=tok.en.value\n" in text
+    assert "DISCORD_CHANNEL_ID" not in text  # optional and unset
+
+
+def test_fly_secrets_refuses_to_print_to_the_screen(bot_settings):
+    with pytest.raises(SystemExit, match="pipe it"):
+        cli.fly_secrets(FakeStdout(tty=True))
+
+
+def test_fly_secrets_lists_what_is_missing(bot_settings, monkeypatch):
+    monkeypatch.delenv("DISCORD_TOKEN")
+    monkeypatch.delenv("TMDB_API_KEY")
+    with pytest.raises(SystemExit, match="DISCORD_TOKEN, TMDB_API_KEY"):
+        cli.fly_secrets(FakeStdout())

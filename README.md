@@ -38,6 +38,7 @@ filmlog queue                # what's waiting to upload
 filmlog remove 949           # drop one by TMDB id
 filmlog set-date 949 2026-12-10   # change a queued film's diary date
 filmlog export               # writes letterboxd_queue_YYYY-MM-DD.csv (-2, -3... if taken)
+filmlog sync yourname       # read your Letterboxd diary feed (default $LETTERBOXD_USERNAME)
 ```
 
 `export` never overwrites an existing file, so an earlier export you haven't uploaded yet is safe.
@@ -63,7 +64,14 @@ bot: Heat (1995): queued
 
 - It only answers you (`DISCORD_OWNER_ID`), in DMs or in one channel (`DISCORD_CHANNEL_ID`).
 - Say when you watched ("yesterday", "last night", "on Saturday", "Dec 3"); no day means today. The AI reads the day, filmlog checks it (not in the future, not long before release), and the "Added to your queue" list shows each date as stored, with a **Change date** button.
-- Commands: `!queue`, `!date <tmdb_id> <date>`, `!remove <tmdb_id>`, `!export` (sends the CSV), `!seed` with your Letterboxd ZIP attached, `!help`.
+- Commands: `!queue`, `!date <tmdb_id> <date>`, `!remove <tmdb_id>`, `!export` (sends the CSV), `!sync` (check your Letterboxd diary now), `!seed` with your Letterboxd ZIP attached, `!help`.
+
+### Staying in sync with Letterboxd
+
+Letterboxd doesn't offer an API for personal projects, so filmlog can't post to your diary. Uploading the CSV at [letterboxd.com/import](https://letterboxd.com/import/) stays a manual step, and two optional settings make it a short one:
+
+- **`LETTERBOXD_USERNAME`**: every 6 hours the bot reads your public diary feed (`letterboxd.com/<username>/rss/`, your latest entries). Films you logged directly on Letterboxd join your history, so they're never queued again. If one was waiting in the queue, the bot takes it out and tells you, so it isn't uploaded twice. `filmlog sync` does the same from the terminal.
+- **`FILMLOG_EXPORT_DAY`** (e.g. `sun`) and **`FILMLOG_EXPORT_TIME`** (default `18:00`, in `FILMLOG_TZ`): once a week the bot syncs the feed, then DMs you the import CSV with the upload link, and marks those films exported once the message is delivered. Nothing is sent when the queue is empty.
 
 ### 1. Supabase (the shared database)
 
@@ -106,7 +114,7 @@ The bot runs as a background service on an Oracle Cloud Always Free server: it s
    ssh ubuntu@IP journalctl -u filmlog-bot -f    # should show "Logged in as ..."
    ```
 
-   `filmlog bot-env` prints `DISCORD_TOKEN`, `DISCORD_OWNER_ID`, `GEMINI_API_KEY`, `TMDB_API_KEY`, `FILMLOG_DATABASE_URL` and, if set, `DISCORD_CHANNEL_ID`. Piping avoids shell quoting, which matters because Supabase passwords often contain characters like `&`, `/` or `}` that break a typed command, and it keeps the values out of your shell history. On the server they're saved to `/etc/filmlog/.env`, readable only by root and the bot. Run the same pipe again after changing a setting.
+   `filmlog bot-env` prints `DISCORD_TOKEN`, `DISCORD_OWNER_ID`, `GEMINI_API_KEY`, `TMDB_API_KEY`, `FILMLOG_DATABASE_URL` and, if set, `DISCORD_CHANNEL_ID`, `LETTERBOXD_USERNAME`, `FILMLOG_EXPORT_DAY` and `FILMLOG_EXPORT_TIME`. Piping avoids shell quoting, which matters because Supabase passwords often contain characters like `&`, `/` or `}` that break a typed command, and it keeps the values out of your shell history. On the server they're saved to `/etc/filmlog/.env`, readable only by root and the bot. Run the same pipe again after changing a setting.
 
 Stop `filmlog bot` on your computer once the server runs it, or both copies will answer. The service sets `FILMLOG_TZ` (what "today" means) to `America/New_York` in `deploy/oracle/filmlog-bot.service`.
 
@@ -177,4 +185,7 @@ Database tests also run against Postgres when `FILMLOG_TEST_DATABASE_URL` points
 | `FILMLOG_TZ` | this computer's time zone; e.g. `America/New_York` (set in `deploy/oracle/filmlog-bot.service` for the bot) |
 | `DISCORD_TOKEN`, `DISCORD_OWNER_ID` | required for `filmlog bot` |
 | `DISCORD_CHANNEL_ID` | optional: a server channel the bot also answers in |
+| `LETTERBOXD_USERNAME` | optional: read your public diary feed every 6 hours (and for `filmlog sync`) |
+| `FILMLOG_EXPORT_DAY` | optional: weekday for the bot's weekly CSV DM, e.g. `sun`; unset or `off` for none |
+| `FILMLOG_EXPORT_TIME` | `18:00` (in `FILMLOG_TZ`) |
 | `TMDB_API_KEY` or `TMDB_READ_TOKEN` | required (either one; you don't need both) |

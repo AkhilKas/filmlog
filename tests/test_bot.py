@@ -276,3 +276,95 @@ def test_bad_token_explains_the_fix(bot_env, monkeypatch):
     monkeypatch.setattr(FilmBot, "run", reject)
     with pytest.raises(SystemExit, match="Reset Token"):
         bot_mod.main()
+
+
+# ---------- diary feed sync and the weekly export ----------
+
+def test_export_schedule():
+    assert bot_mod.export_schedule(None, None) is None
+    assert bot_mod.export_schedule("off", "18:00") is None
+    day, at = bot_mod.export_schedule("Sunday", None)
+    assert day == 6 and (at.hour, at.minute) == (18, 0) and at.tzinfo is not None
+    assert bot_mod.export_schedule("sun", "09:30")[1].hour == 9
+    with pytest.raises(ValueError):
+        bot_mod.export_schedule("someday", None)
+    with pytest.raises(ValueError):
+        bot_mod.export_schedule("sun", "6pm")
+
+
+FEED_ENTRIES = [{"title": "Heat", "year": 1995, "tmdb_id": 949, "watched_date": "2026-12-12"}]
+
+
+@pytest.fixture
+def scheduled_bot(db_path):
+    bot = FilmBot(OWNER, CHANNEL, db_factory=lambda: FilmDB(db_path), letterboxd_user="someone",
+                  schedule=(6, dt.time(18)))
+    bot.fetch_feed = lambda username: FEED_ENTRIES
+    bot.dms = []
+
+    async def dm_owner(text, file=None):
+        bot.dms.append((text, file))
+
+    bot.dm_owner = dm_owner
+    return bot
+
+
+async def test_sync_command_reports_and_clears_queue(scheduled_bot, db_path):
+    with FilmDB(db_path) as db:
+        db.enqueue(949, "Heat", 1995)
+    msg = Message("!sync")
+    await scheduled_bot.on_message(msg)
+    text = msg.channel.sent[-1][0]
+    assert "1 new to your history" in text and "took Heat out of the queue" in text
+    assert scheduled_bot.dms == []  # answered in the conversation, no extra DM
+    with FilmDB(db_path) as db:
+        assert db.pending() == []
+
+
+async def test_sync_command_without_username(filmbot):
+    msg = Message("!sync")
+    await filmbot.on_message(msg)
+    assert "LETTERBOXD_USERNAME" in msg.channel.sent[-1][0]
+
+
+async def test_sync_failure_is_reported_not_raised(scheduled_bot):
+    def broken(username):
+        raise OSError("network down")
+
+    scheduled_bot.fetch_feed = broken
+    msg = Message("!sync")
+    await scheduled_bot.on_message(msg)
+    assert "Couldn't read your Letterboxd diary feed: network down" in msg.channel.sent[-1][0]
+
+
+async def test_weekly_export_dms_csv_then_marks_exported(scheduled_bot, db_path):
+    scheduled_bot.fetch_feed = lambda username: []
+    with FilmDB(db_path) as db:
+        db.enqueue(603, "The Matrix", 1999, watched_date="2026-12-12")
+    await scheduled_bot.send_weekly_export()
+    (text, (name, content)), = scheduled_bot.dms
+    assert text.startswith("**Weekly export**") and "letterboxd.com/import" in text
+    assert b"The Matrix,1999,603,2026-12-12" in content
+    with FilmDB(db_path) as db:
+        assert db.pending() == []
+
+
+async def test_weekly_export_skips_films_already_on_letterboxd(scheduled_bot, db_path):
+    with FilmDB(db_path) as db:
+        db.enqueue(949, "Heat", 1995)
+    await scheduled_bot.send_weekly_export()
+    assert [t for t, _ in scheduled_bot.dms] == ["Already in your Letterboxd diary, so I took Heat out of the queue."]
+
+
+async def test_weekly_export_keeps_queue_if_sending_fails(scheduled_bot, db_path):
+    scheduled_bot.fetch_feed = lambda username: []
+
+    async def offline(text, file=None):
+        raise OSError("Discord unreachable")
+
+    scheduled_bot.dm_owner = offline
+    with FilmDB(db_path) as db:
+        db.enqueue(603, "The Matrix", 1999)
+    await scheduled_bot.send_weekly_export()
+    with FilmDB(db_path) as db:
+        assert len(db.pending()) == 1  # still pending, so next week's export includes it

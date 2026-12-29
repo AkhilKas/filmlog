@@ -160,7 +160,7 @@ Exported rows stay in the database marked as exported, so a film you've uploaded
 
 ## Known gaps
 
-- **Films you log by hand** on the Letterboxd app or site aren't in the cache until you re-seed from a new export. If you log a film by hand and then also tell the agent, it will queue it again. The importer preview will show the duplicate, but re-seeding every month or so avoids it.
+- **Films you log by hand** on the Letterboxd app or site are only picked up from your diary feed (set `LETTERBOXD_USERNAME`, or run `filmlog sync`), which covers your latest entries but not films marked watched without a diary entry. For those, re-seed from a new export now and then.
 - **Matching against your history is by normalized title and year** (allowing a one-year difference), because Letterboxd's export doesn't include TMDB IDs. Two different films with the same title released a year apart could collide. This is rare. Titles in non-Latin scripts are matched exactly (case- and punctuation-insensitive) rather than transliterated.
 - **In the terminal, the diary date comes from you, never from the AI.** It's today unless you pass `--date` (YYYY-MM-DD, `today` or `yesterday`). If you write "last night" without `--date`, the film is still dated today, and the reply tells you the `set-date` command to fix it. Dates in the future, or more than a year before the film's release, are refused as likely typos.
 - **Exporting marks rows as done.** If you lose the CSV before uploading, there's no "re-export" command yet. The rows are still in the `queue` table of the database.

@@ -8,6 +8,7 @@
   filmlog remove 550                      drop a queued film by TMDB id
   filmlog set-date 550 2026-12-10         change a queued film's diary date
   filmlog export                          write the import CSV and mark those rows as exported
+  filmlog sync                            read your Letterboxd diary feed ($LETTERBOXD_USERNAME) into the history
   filmlog migrate                         copy ~/.filmlog/filmlog.db into $FILMLOG_DATABASE_URL (Supabase)
   filmlog bot                             run the Discord bot
   filmlog bot-env | ssh <server> sudo ...     copy the bot's settings from .env to its server (see README)
@@ -32,7 +33,16 @@ def _default_export_path() -> Path:
 
 
 BOT_SECRETS = ("DISCORD_TOKEN", "DISCORD_OWNER_ID", "GEMINI_API_KEY", "FILMLOG_DATABASE_URL")
-OPTIONAL_BOT_SECRETS = ("DISCORD_CHANNEL_ID", "TMDB_API_KEY", "TMDB_READ_TOKEN", "GOOGLE_API_KEY", "FILMLOG_MODEL")
+OPTIONAL_BOT_SECRETS = (
+    "DISCORD_CHANNEL_ID",
+    "TMDB_API_KEY",
+    "TMDB_READ_TOKEN",
+    "GOOGLE_API_KEY",
+    "FILMLOG_MODEL",
+    "LETTERBOXD_USERNAME",
+    "FILMLOG_EXPORT_DAY",
+    "FILMLOG_EXPORT_TIME",
+)
 
 
 def bot_env(stdout=None) -> None:
@@ -95,6 +105,9 @@ def main(argv=None):
     e = sub.add_parser("export", help="write the Letterboxd import CSV")
     e.add_argument("-o", "--out", help="output path, must not exist yet (default letterboxd_queue_YYYY-MM-DD.csv, numbered if taken)")
 
+    sy = sub.add_parser("sync", help="read your public Letterboxd diary feed into the history")
+    sy.add_argument("username", nargs="?", help="Letterboxd username (default $LETTERBOXD_USERNAME)")
+
     m = sub.add_parser("migrate", help="copy a local SQLite database into this one (e.g. Supabase)")
     m.add_argument("source", nargs="?", help="SQLite file to copy from (default ~/.filmlog/filmlog.db or $FILMLOG_DB)")
 
@@ -132,6 +145,24 @@ def main(argv=None):
             films, queued = db.copy_from(src)
         print(f"Copied {source} into {db.location}: {films} films added to history, {queued} to the queue.")
         print(f"History now holds {db.count_logged()} films.")
+        return
+
+    if args.cmd == "sync":
+        from .letterboxd import fetch_feed
+
+        username = args.username or os.environ.get("LETTERBOXD_USERNAME")
+        if not username:
+            raise SystemExit("Give a Letterboxd username, or set LETTERBOXD_USERNAME.")
+        try:
+            entries = fetch_feed(username)
+        except ValueError as e:
+            raise SystemExit(str(e)) from None
+        except OSError as e:
+            raise SystemExit(f"Couldn't read the diary feed: {e}") from None
+        added, cleared = db.sync_watched(entries)
+        print(f"Read {len(entries)} diary entries: {added} new to your history.")
+        if cleared:
+            print("Already on Letterboxd, taken out of the queue: " + ", ".join(cleared))
         return
 
     if args.cmd == "seed":

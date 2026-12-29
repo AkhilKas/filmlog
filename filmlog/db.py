@@ -276,6 +276,25 @@ class FilmDB:
         with open(path, newline="", encoding="utf-8-sig") as f:
             return self._ingest_rows(csv.DictReader(f), path.name)
 
+    def sync_watched(self, entries: list[dict]) -> tuple[int, list[str]]:
+        """Record films logged directly on Letterboxd (from the diary feed).
+
+        Each goes into the history, so it's never queued as new. A pending queue entry for the same
+        film is marked exported: it's already on Letterboxd, and uploading it would add a duplicate.
+        Returns (films added to history, titles taken out of the queue).
+        """
+        added = self._ingest_rows(({"Name": e["title"], "Year": e["year"]} for e in entries), "rss")
+        cleared, stamp = [], _stamp()
+        for e in entries:
+            row = self._exec(
+                "SELECT title FROM {queue} WHERE tmdb_id = ? AND exported_at IS NULL", (e["tmdb_id"],)
+            ).fetchone()
+            if row:
+                self._exec("UPDATE {queue} SET exported_at = ? WHERE tmdb_id = ?", (stamp, e["tmdb_id"]))
+                cleared.append(row["title"])
+        self.conn.commit()
+        return added, cleared
+
     def copy_from(self, source: "FilmDB") -> tuple[int, int]:
         """Copy another database's history and queue into this one, skipping what's already here.
 

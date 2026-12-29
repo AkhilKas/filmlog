@@ -2,6 +2,11 @@
 
 Only answers its owner (DISCORD_OWNER_ID), in DMs or in one channel (DISCORD_CHANNEL_ID).
 Run with `filmlog bot`; see the README for setup.
+
+Optional schedules:
+  LETTERBOXD_USERNAME   read your public diary feed every few hours, so films logged directly on
+                        Letterboxd count as watched (and leave the queue)
+  FILMLOG_EXPORT_DAY    e.g. sun: DM the import CSV every week on that day, at FILMLOG_EXPORT_TIME (18:00)
 """
 import asyncio
 import datetime as dt
@@ -16,13 +21,18 @@ from pathlib import Path
 import discord
 from discord.ext import tasks
 
+from zoneinfo import ZoneInfo
+
 from .db import FilmDB, default_db_path, parse_date, today
+from .letterboxd import feed_url, fetch_feed
 
 log = logging.getLogger("filmlog.bot")
 
 ANSWER_TIMEOUT = 300  # seconds to wait for the answer to a clarifying question
 MAX_UPLOAD = 50 * 1024 * 1024
 DISCORD_LIMIT = 2000
+FEED_SYNC_HOURS = 6
+DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
 HELP = """**filmlog**: tell me what you watched, e.g. `watched Heat yesterday and Dune on Saturday`.
 No day mentioned means today. Each film I add gets a **Change date** button.
@@ -31,6 +41,7 @@ No day mentioned means today. Each film I add gets a **Change date** button.
 `!date <tmdb_id> <date>`: change a diary date (YYYY-MM-DD, today, yesterday)
 `!remove <tmdb_id>`: take a film out of the queue
 `!export`: get the Letterboxd import CSV (marks those films as exported)
+`!sync`: check your Letterboxd diary now for films you logged there directly
 `!seed` with your Letterboxd export ZIP attached: load your history
 `!help`: this message"""
 
@@ -121,8 +132,36 @@ def split_message(text: str, limit: int = DISCORD_LIMIT) -> list[str]:
     return chunks + [text] if text else chunks
 
 
+def export_schedule(day: str | None, time: str | None) -> tuple[int, dt.time] | None:
+    """(weekday, time of day in FILMLOG_TZ) for the weekly export, or None when it's off."""
+    day = (day or "").strip().lower()[:3]
+    if day in ("", "off", "no"):
+        return None
+    if day not in DAYS:
+        raise ValueError(f"FILMLOG_EXPORT_DAY should be a weekday like sun, not {day!r}")
+    try:
+        at = dt.time.fromisoformat((time or "18:00").strip())
+    except ValueError:
+        raise ValueError(f"FILMLOG_EXPORT_TIME should look like 18:00, not {time!r}") from None
+    tz = os.environ.get("FILMLOG_TZ")
+    # Same clock as today(): FILMLOG_TZ, else this computer's time zone.
+    return DAYS.index(day), at.replace(tzinfo=ZoneInfo(tz) if tz else dt.datetime.now().astimezone().tzinfo)
+
+
+def cleared_note(titles: list[str]) -> str:
+    return "Already in your Letterboxd diary, so I took " + ", ".join(titles) + " out of the queue."
+
+
 class FilmBot(discord.Client):
-    def __init__(self, owner_id: int, channel_id: int | None = None, db_factory=FilmDB, agent_factory=None):
+    def __init__(
+        self,
+        owner_id: int,
+        channel_id: int | None = None,
+        db_factory=FilmDB,
+        agent_factory=None,
+        letterboxd_user: str | None = None,
+        schedule: tuple[int, dt.time] | None = None,
+    ):
         intents = discord.Intents.default()
         # Reading messages in a server channel needs the Message Content intent; DMs don't.
         intents.message_content = channel_id is not None
@@ -133,11 +172,19 @@ class FilmBot(discord.Client):
         self.agent_factory = agent_factory
         self.work_lock = asyncio.Lock()  # one request at a time: the queue is small and order matters
         self.answers: dict[int, asyncio.Future] = {}  # channel id -> pending clarifying question
+        self.letterboxd_user = letterboxd_user
+        self.fetch_feed = fetch_feed
+        self.schedule = schedule
 
     # ---------- lifecycle ----------
 
     async def setup_hook(self):
         self.heartbeat.start()
+        if self.letterboxd_user:
+            self.feed_sync.start()
+        if self.schedule:
+            self.weekly_export.change_interval(time=self.schedule[1])
+            self.weekly_export.start()
 
     async def on_ready(self):
         where = f"DMs and channel {self.channel_id}" if self.channel_id else "DMs"
@@ -150,6 +197,52 @@ class FilmBot(discord.Client):
             log.info("Heartbeat written")
         except Exception:
             log.exception("Heartbeat failed")
+
+    @tasks.loop(hours=FEED_SYNC_HOURS)
+    async def feed_sync(self):
+        async with self.work_lock:
+            await self.sync_and_report()
+
+    @tasks.loop(hours=24)  # the real time of day is set in setup_hook
+    async def weekly_export(self):
+        if today().weekday() != self.schedule[0]:
+            return
+        async with self.work_lock:
+            await self.send_weekly_export()
+
+    async def sync_and_report(self, quiet: bool = True) -> str:
+        """Pull the diary feed into the database. Tells the owner if that took films out of the queue."""
+        try:
+            entries = await asyncio.to_thread(self.fetch_feed, self.letterboxd_user)
+            added, cleared = await asyncio.to_thread(self.with_db, lambda db: db.sync_watched(entries))
+        except Exception as e:
+            log.exception("Letterboxd feed sync failed")
+            return f"Couldn't read your Letterboxd diary feed: {e}"
+        log.info("Feed sync: %d entries, %d new to history, %d cleared from queue", len(entries), added, len(cleared))
+        if cleared and quiet:
+            await self.dm_owner(cleared_note(cleared))
+        parts = [f"Checked your last {len(entries)} diary entries: {added} new to your history."]
+        if cleared:
+            parts.append(cleared_note(cleared))
+        return " ".join(parts)
+
+    async def send_weekly_export(self):
+        try:
+            if self.letterboxd_user:  # first catch films already logged on Letterboxd, so they aren't uploaded twice
+                await self.sync_and_report()
+            reply = await asyncio.to_thread(self.with_db, lambda db: run_command(db, "!export"))
+            if reply.file is None:
+                log.info("Weekly export: nothing pending")
+                return
+            await self.dm_owner("**Weekly export**\n" + reply.text, file=reply.file)
+            await asyncio.to_thread(self.with_db, reply.after_send)  # only once the file was delivered
+        except Exception:
+            log.exception("Weekly export failed")
+
+    async def dm_owner(self, text: str, file: tuple[str, bytes] | None = None):
+        owner = self.get_user(self.owner_id) or await self.fetch_user(self.owner_id)
+        attachment = discord.File(io.BytesIO(file[1]), filename=file[0]) if file else None
+        await owner.send(text, file=attachment)
 
     def with_db(self, fn):
         """A fresh connection per request: nothing to go stale on a bot that runs for weeks."""
@@ -179,6 +272,8 @@ class FilmBot(discord.Client):
             try:
                 if text.lower().startswith("!seed"):
                     await self.seed(message)
+                elif text.lower().split()[0] == "!sync":
+                    await self.sync_command(message)
                 elif text.startswith("!"):
                     await self.command(message, text)
                 else:
@@ -194,6 +289,14 @@ class FilmBot(discord.Client):
         await message.channel.send(reply.text, file=file)
         if reply.after_send:
             await asyncio.to_thread(self.with_db, reply.after_send)
+
+    async def sync_command(self, message):
+        if not self.letterboxd_user:
+            await message.channel.send("Set LETTERBOXD_USERNAME on the bot's server to read your diary feed.")
+            return
+        async with message.channel.typing():
+            text = await self.sync_and_report(quiet=False)
+        await message.channel.send(text)
 
     async def seed(self, message):
         files = [a for a in message.attachments if a.filename.lower().endswith((".zip", ".csv"))]
@@ -306,17 +409,30 @@ def main():
     owner, channel = os.environ["DISCORD_OWNER_ID"], os.environ.get("DISCORD_CHANNEL_ID")
     if not owner.isdigit() or (channel and not channel.isdigit()):
         raise SystemExit("DISCORD_OWNER_ID and DISCORD_CHANNEL_ID must be numeric Discord ids.")
+    letterboxd_user = os.environ.get("LETTERBOXD_USERNAME", "").strip() or None
+    try:
+        if letterboxd_user:
+            feed_url(letterboxd_user)
+        schedule = export_schedule(os.environ.get("FILMLOG_EXPORT_DAY"), os.environ.get("FILMLOG_EXPORT_TIME"))
+    except ValueError as e:
+        raise SystemExit(str(e)) from None
     if not os.environ.get("FILMLOG_DATABASE_URL"):
         log.warning("FILMLOG_DATABASE_URL is not set: using the local file %s", default_db_path())
 
     with FilmDB() as db:  # fail fast if the database is unreachable; also creates the tables
         log.info("Database: %s (%d films in history)", db.location, db.count_logged())
+    if letterboxd_user:
+        log.info("Reading %s every %d hours", feed_url(letterboxd_user), FEED_SYNC_HOURS)
+    if schedule:
+        log.info("Weekly export: every %s at %s (%s)", DAYS[schedule[0]], schedule[1].strftime("%H:%M"), schedule[1].tzinfo)
 
     # filmlog never joins voice channels, so the optional voice libraries aren't needed.
     discord.VoiceClient.warn_nacl = False
     discord.VoiceClient.warn_dave = False
     try:
-        FilmBot(int(owner), int(channel) if channel else None).run(os.environ["DISCORD_TOKEN"], log_handler=None)
+        FilmBot(
+            int(owner), int(channel) if channel else None, letterboxd_user=letterboxd_user, schedule=schedule
+        ).run(os.environ["DISCORD_TOKEN"], log_handler=None)
     except discord.PrivilegedIntentsRequired:
         raise SystemExit(
             f"Discord refused to connect: reading messages in channel {channel} needs the Message Content Intent.\n"

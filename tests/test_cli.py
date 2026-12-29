@@ -188,3 +188,27 @@ def test_bot_env_lists_what_is_missing(bot_settings, monkeypatch):
     monkeypatch.delenv("TMDB_API_KEY")
     with pytest.raises(SystemExit, match="DISCORD_TOKEN, TMDB_API_KEY"):
         cli.bot_env(FakeStdout())
+
+
+def test_sync_command(tmp_path, monkeypatch, capsys):
+    from filmlog import letterboxd
+
+    db_path = tmp_path / "test.db"
+    with FilmDB(db_path) as db:
+        db.enqueue(949, "Heat", 1995)
+    seen = []
+
+    def fake_fetch(username):
+        seen.append(username)
+        return [{"title": "Heat", "year": 1995, "tmdb_id": 949, "watched_date": "2026-12-12"}]
+
+    monkeypatch.setattr(letterboxd, "fetch_feed", fake_fetch)
+    monkeypatch.setenv("LETTERBOXD_USERNAME", "someone")
+    cli.main(["--db", str(db_path), "sync"])
+    out = capsys.readouterr().out
+    assert seen == ["someone"]
+    assert "1 new to your history" in out and "taken out of the queue: Heat" in out
+
+    monkeypatch.delenv("LETTERBOXD_USERNAME")
+    with pytest.raises(SystemExit, match="LETTERBOXD_USERNAME"):
+        cli.main(["--db", str(db_path), "sync"])
